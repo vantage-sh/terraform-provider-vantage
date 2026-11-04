@@ -24,6 +24,7 @@ type teamDataSourceModel struct {
 	Description           types.String `tfsdk:"description"`
 	DefaultDashboardToken types.String `tfsdk:"default_dashboard_token"`
 	WorkspaceTokens       types.Set    `tfsdk:"workspace_tokens"`
+	WorkspaceAccess       types.Set    `tfsdk:"workspace_access"`
 	UserTokens            types.Set    `tfsdk:"user_tokens"`
 	UserEmails            types.Set    `tfsdk:"user_emails"`
 }
@@ -90,6 +91,7 @@ func (d *teamsDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 			Description:           types.StringPointerValue(team.Description),
 			DefaultDashboardToken: types.StringPointerValue(team.DefaultDashboardToken),
 			WorkspaceTokens:       workspaceTokens,
+			WorkspaceAccess:       teamWorkspaceAccessFromAPI(ctx, team.WorkspaceAccess, &resp.Diagnostics),
 			UserTokens:            userTokens,
 			UserEmails:            userEmails,
 		})
@@ -121,6 +123,13 @@ func (d *teamsDataSource) Schema(ctx context.Context, req datasource.SchemaReque
 						},
 						"default_dashboard_token": schema.StringAttribute{
 							Computed: true,
+						},
+						"workspace_access": schema.SetNestedAttribute{
+							Computed: true,
+							NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+								"workspace_token": schema.StringAttribute{Computed: true},
+								"role":            schema.StringAttribute{Computed: true},
+							}},
 						},
 						"workspace_tokens": schema.SetAttribute{
 							ElementType: types.StringType,

@@ -18,7 +18,10 @@ resource "vantage_team" "demo_team" {
   description             = "Demo Team Description"
   default_dashboard_token = "dshbrd_a2846903070824f4"
   user_emails             = ["support@vantage.sh"]
-  workspace_tokens        = ["wrkspc_47c3254c790e9351"]
+  workspace_access = [
+    { workspace_token = "wrkspc_47c3254c790e9351", role = "editor" },
+    { workspace_token = "wrkspc_93d7465da2614502", role = "viewer" },
+  ]
 }
 ```
 
@@ -36,9 +39,18 @@ resource "vantage_team" "demo_team" {
 - `role` (String) The role to assign to the provided Users. Defaults to 'editor' which has editor permissions.
 - `user_emails` (Set of String) The User emails to associate to the Team.
 - `user_tokens` (Set of String) The User tokens to associate to the Team.
-- `workspace_tokens` (Set of String) The Workspace tokens to associate to the Team.
+- `workspace_access` (Attributes Set) Workspace access for the Team. Replaces all associations; use an empty set to clear. Conflicts with workspace_tokens. Omit to preserve existing access. (see [below for nested schema](#nestedatt--workspace_access))
+- `workspace_tokens` (Set of String) Workspace tokens to associate to the Team. Conflicts with workspace_access. New associations default to editor; retained Workspaces keep their roles.
 
 ### Read-Only
 
 - `id` (String) The id of the team
 - `token` (String) The token of the Team
+
+<a id="nestedatt--workspace_access"></a>
+### Nested Schema for `workspace_access`
+
+Required:
+
+- `role` (String) The Team's access to the Workspace: editor (Can Edit) or viewer (Can View).
+- `workspace_token` (String) The Workspace token.

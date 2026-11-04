@@ -6,6 +6,7 @@ import (
 
 	sdkacctest "github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/terraform"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/acctest"
 )
 
@@ -309,8 +310,212 @@ data "vantage_workspaces" "test" {}
 data "vantage_users" "test" {}
 resource "vantage_team" "team" {
 	user_tokens = [data.vantage_users.test.users[0].token]
+ workspace_tokens = []
 	name = %[1]q
 	description = %[2]q
 }
 	`, title, description)
+}
+
+func TestAccVantageTeam_workspaceAccess(t *testing.T) {
+	name := sdkacctest.RandStringFromCharSet(10, sdkacctest.CharSetAlphaNum)
+	initial := testAccTeamWorkspaceAccess(name, `[
+  { workspace_token = vantage_workspace.access[0].token, role = "editor" },
+  { workspace_token = vantage_workspace.access[1].token, role = "viewer" }
+ ]`)
+	updated := testAccTeamWorkspaceAccess(name, `[
+  { workspace_token = vantage_workspace.access[0].token, role = "viewer" },
+  { workspace_token = vantage_workspace.access[1].token, role = "viewer" }
+ ]`)
+	removed := testAccTeamWorkspaceAccess(name, `[
+  { workspace_token = vantage_workspace.access[0].token, role = "viewer" }
+ ]`)
+	cleared := testAccTeamWorkspaceAccess(name, `[]`)
+	renamed := testAccTeamWorkspaces(name, name+"-renamed", `workspace_access = [
+  { workspace_token = vantage_workspace.access[0].token, role = "editor" },
+  { workspace_token = vantage_workspace.access[1].token, role = "viewer" }
+ ]`)
+	unmanaged := testAccTeamWorkspaces(name, name+"-unmanaged", "")
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { acctest.PreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: initial,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_access.#", "2"),
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "2"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.0", "editor"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.1", "viewer"),
+					resource.TestCheckTypeSetElemAttrPair("vantage_team.team", "workspace_access.*.workspace_token", "vantage_workspace.access.0", "token"),
+					resource.TestCheckTypeSetElemAttrPair("vantage_team.team", "workspace_access.*.workspace_token", "vantage_workspace.access.1", "token"),
+				),
+			},
+			{Config: initial, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{ResourceName: "vantage_team.team", ImportState: true, ImportStateVerify: true},
+			{
+				Config: renamed,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "name", name+"-renamed"),
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "2"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.0", "editor"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.1", "viewer"),
+				),
+			},
+			{Config: renamed, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{
+				Config: unmanaged,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "name", name+"-unmanaged"),
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "2"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.0", "editor"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.1", "viewer"),
+				),
+			},
+			{Config: unmanaged, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{
+				Config: updated,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_access.#", "2"),
+					resource.TestCheckTypeSetElemNestedAttrs("vantage_team.team", "workspace_access.*", map[string]string{"role": "viewer"}),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.0", "viewer"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.1", "viewer"),
+				),
+			},
+			{Config: updated, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{
+				Config: removed,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_access.#", "1"),
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "1"),
+					resource.TestCheckTypeSetElemAttrPair("vantage_team.team", "workspace_access.*.workspace_token", "vantage_workspace.access.0", "token"),
+				),
+			},
+			{Config: removed, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{
+				Config: cleared,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_access.#", "0"),
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "0"),
+				),
+			},
+			{Config: cleared, PlanOnly: true, ExpectNonEmptyPlan: false},
+		},
+	})
+}
+
+func testAccTeamWorkspaceAccess(name, access string) string {
+	return testAccTeamWorkspaces(name, name, "workspace_access = "+access)
+}
+
+func testAccTeamWorkspaces(workspaceName, teamName, workspaceConfig string) string {
+	return fmt.Sprintf(`
+resource "vantage_workspace" "access" {
+ count = 2
+ name = "%[1]s-${count.index}"
+ currency = "USD"
+ enable_currency_conversion = false
+ exchange_rate_date = "daily_rate"
+}
+resource "vantage_team" "team" {
+ name = %[2]q
+ description = ""
+ %[3]s
+}
+data "vantage_teams" "test" {
+ depends_on = [vantage_team.team]
+}
+`, workspaceName, teamName, workspaceConfig)
+}
+
+func TestAccVantageTeam_workspaceTokensCompatibility(t *testing.T) {
+	name := sdkacctest.RandStringFromCharSet(10, sdkacctest.CharSetAlphaNum)
+	tokens := "workspace_tokens = [vantage_workspace.access[0].token, vantage_workspace.access[1].token]"
+	config := testAccTeamWorkspaces(name, name, tokens)
+	renamed := testAccTeamWorkspaces(name, name+"-renamed", tokens)
+	unmanaged := testAccTeamWorkspaces(name, name+"-unmanaged", "")
+	cleared := testAccTeamWorkspaces(name, name+"-unmanaged", "workspace_tokens = []")
+	checkWorkspaces := resource.ComposeTestCheckFunc(
+		resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "2"),
+		resource.TestCheckResourceAttr("vantage_team.team", "workspace_access.#", "2"),
+		testAccCheckTeamWorkspaceAccess("vantage_workspace.access.0", "editor"),
+		testAccCheckTeamWorkspaceAccess("vantage_workspace.access.1", "editor"),
+	)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { acctest.PreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config,
+				Check:  checkWorkspaces,
+			},
+			{Config: config, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{ResourceName: "vantage_team.team", ImportState: true, ImportStateVerify: true},
+			{
+				Config: renamed,
+				Check: resource.ComposeTestCheckFunc(checkWorkspaces,
+					resource.TestCheckResourceAttr("vantage_team.team", "name", name+"-renamed")),
+			},
+			{Config: renamed, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{
+				Config: unmanaged,
+				Check: resource.ComposeTestCheckFunc(checkWorkspaces,
+					resource.TestCheckResourceAttr("vantage_team.team", "name", name+"-unmanaged")),
+			},
+			{Config: unmanaged, PlanOnly: true, ExpectNonEmptyPlan: false},
+			{
+				Config: cleared,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_tokens.#", "0"),
+					resource.TestCheckResourceAttr("vantage_team.team", "workspace_access.#", "0"),
+				),
+			},
+			{Config: cleared, PlanOnly: true, ExpectNonEmptyPlan: false},
+		},
+	})
+}
+
+func TestAccVantageTeam_clearUserTokens(t *testing.T) {
+	name := sdkacctest.RandStringFromCharSet(10, sdkacctest.CharSetAlphaNum)
+	cleared := fmt.Sprintf(`
+resource "vantage_team" "team" {
+ name = %q
+ description = ""
+ workspace_tokens = []
+ user_tokens = []
+}
+`, name)
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { acctest.PreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: testAccTeamWithUserTokens(name, ""),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "user_tokens.#", "1"),
+					resource.TestCheckResourceAttr("vantage_team.team", "user_emails.#", "1"),
+				),
+			},
+			{
+				Config: cleared,
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttr("vantage_team.team", "user_tokens.#", "0"),
+					resource.TestCheckResourceAttr("vantage_team.team", "user_emails.#", "0"),
+				),
+			},
+			{Config: cleared, PlanOnly: true, ExpectNonEmptyPlan: false},
+		},
+	})
+}
+
+func testAccCheckTeamWorkspaceAccess(workspace, role string) resource.TestCheckFunc {
+	return func(state *terraform.State) error {
+		ws, ok := state.RootModule().Resources[workspace]
+		if !ok {
+			return fmt.Errorf("Workspace %s missing from state", workspace)
+		}
+		return resource.TestCheckTypeSetElemNestedAttrs("vantage_team.team", "workspace_access.*", map[string]string{
+			"workspace_token": ws.Primary.Attributes["token"], "role": role,
+		})(state)
+	}
 }

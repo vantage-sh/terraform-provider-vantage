@@ -30,4 +30,13 @@ Read-Only:
 - `token` (String)
 - `user_emails` (Set of String)
 - `user_tokens` (Set of String)
+- `workspace_access` (Attributes Set) (see [below for nested schema](#nestedatt--teams--workspace_access))
 - `workspace_tokens` (Set of String)
+
+<a id="nestedatt--teams--workspace_access"></a>
+### Nested Schema for `teams.workspace_access`
+
+Read-Only:
+
+- `role` (String)
+- `workspace_token` (String)
