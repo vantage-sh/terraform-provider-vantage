@@ -8,7 +8,9 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/datasource_business_metrics"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/resource_business_metric"
 	modelsv2 "github.com/vantage-sh/vantage-go/vantagev2/models"
@@ -551,6 +553,31 @@ func (m *businessMetricResourceModel) applyPayload(ctx context.Context, payload 
 	return applyPayload(ctx, m, payload)
 }
 
+// cloudwatchDimensions copies a configured dimensions list. An empty list is an
+// empty slice so the request sends [] rather than null. A null or whitespace
+// name or value is rejected here as well as at plan time.
+func cloudwatchDimensions[T any](ctx context.Context, list basetypes.ListValue, diags *diag.Diagnostics, newItem func(name, value string) *T) []*T {
+	var tfDimensions []resource_business_metric.DimensionsValue
+	diags.Append(list.ElementsAs(ctx, &tfDimensions, false)...)
+	if diags.HasError() {
+		return nil
+	}
+
+	items := make([]*T, 0, len(tfDimensions))
+	for i, dim := range tfDimensions {
+		if cloudwatchDimensionFieldBlank(dim.Name) || cloudwatchDimensionFieldBlank(dim.Value) {
+			diags.AddAttributeError(
+				path.Root("cloudwatch_fields").AtName("dimensions").AtListIndex(i),
+				"Invalid CloudWatch dimension",
+				cloudwatchDimensionRequirement,
+			)
+			return nil
+		}
+		items = append(items, newItem(dim.Name.ValueString(), dim.Value.ValueString()))
+	}
+	return items
+}
+
 func (m *businessMetricResourceModel) toCreate(ctx context.Context, diags *diag.Diagnostics) *modelsv2.CreateBusinessMetric {
 	model := &modelsv2.CreateBusinessMetric{
 		Title: m.Title.ValueStringPointer(),
@@ -567,23 +594,13 @@ func (m *businessMetricResourceModel) toCreate(ctx context.Context, diags *diag.
 		}
 
 		if !m.CloudwatchFields.Dimensions.IsNull() && !m.CloudwatchFields.Dimensions.IsUnknown() {
-			dimsLen := len(m.CloudwatchFields.Dimensions.Elements())
-			if dimsLen > 0 {
-				dimensions := make([]*modelsv2.CreateBusinessMetricCloudwatchFieldsDimensionsItems0, 0, dimsLen)
-				var tfDimensions []resource_business_metric.DimensionsValue
-				diags.Append(m.CloudwatchFields.Dimensions.ElementsAs(ctx, &tfDimensions, false)...)
-				if diags.HasError() {
-					return nil
-				}
-
-				for _, dim := range tfDimensions {
-					dimensions = append(dimensions, &modelsv2.CreateBusinessMetricCloudwatchFieldsDimensionsItems0{
-						Name:  dim.Name.ValueString(),
-						Value: dim.Value.ValueString(),
-					})
-				}
-				cloudwatchFields.Dimensions = dimensions
+			dimensions := cloudwatchDimensions(ctx, m.CloudwatchFields.Dimensions, diags, func(name, value string) *modelsv2.CreateBusinessMetricCloudwatchFieldsDimensionsItems0 {
+				return &modelsv2.CreateBusinessMetricCloudwatchFieldsDimensionsItems0{Name: name, Value: value}
+			})
+			if diags.HasError() {
+				return nil
 			}
+			cloudwatchFields.Dimensions = dimensions
 		}
 
 		model.CloudwatchFields = cloudwatchFields
@@ -748,23 +765,13 @@ func (m *businessMetricResourceModel) toUpdate(ctx context.Context, diags *diag.
 		}
 
 		if !m.CloudwatchFields.Dimensions.IsNull() && !m.CloudwatchFields.Dimensions.IsUnknown() {
-			dimsLen := len(m.CloudwatchFields.Dimensions.Elements())
-			if dimsLen > 0 {
-				dimensions := make([]*modelsv2.UpdateBusinessMetricCloudwatchFieldsDimensionsItems0, 0, dimsLen)
-				var tfDimensions []resource_business_metric.DimensionsValue
-				diags.Append(m.CloudwatchFields.Dimensions.ElementsAs(ctx, &tfDimensions, false)...)
-				if diags.HasError() {
-					return nil
-				}
-
-				for _, dim := range tfDimensions {
-					dimensions = append(dimensions, &modelsv2.UpdateBusinessMetricCloudwatchFieldsDimensionsItems0{
-						Name:  dim.Name.ValueString(),
-						Value: dim.Value.ValueString(),
-					})
-				}
-				cloudwatchFields.Dimensions = dimensions
+			dimensions := cloudwatchDimensions(ctx, m.CloudwatchFields.Dimensions, diags, func(name, value string) *modelsv2.UpdateBusinessMetricCloudwatchFieldsDimensionsItems0 {
+				return &modelsv2.UpdateBusinessMetricCloudwatchFieldsDimensionsItems0{Name: name, Value: value}
+			})
+			if diags.HasError() {
+				return nil
 			}
+			cloudwatchFields.Dimensions = dimensions
 		}
 
 		model.CloudwatchFields = cloudwatchFields
