@@ -53,7 +53,7 @@ Optional:
 
 Optional:
 
-- `dimensions` (Attributes List) The dimensions used to pull specific statistical data for Cloudwatch metrics. (see [below for nested schema](#nestedatt--cloudwatch_fields--dimensions))
+- `dimensions` (Attributes List) Each dimension needs a name and a value. (see [below for nested schema](#nestedatt--cloudwatch_fields--dimensions))
 - `integration_token` (String) Integration token for the account from which you would like to fetch metrics.
 - `label_dimension` (String) The dimension used to aggregate the Cloudwatch metrics.
 - `metric_name` (String) The metric name used to import Cloudwatch metrics.

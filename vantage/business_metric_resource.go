@@ -2,6 +2,7 @@ package vantage
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -12,10 +13,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/resource_business_metric"
 	businessmetricsv2 "github.com/vantage-sh/vantage-go/vantagev2/vantage/business_metrics"
 )
+
+const cloudwatchDimensionRequirement = "Each dimension needs a name and a value."
 
 var (
 	_ resource.Resource                = (*businessMetricResource)(nil)
@@ -57,7 +62,58 @@ func (r *businessMetricResource) Schema(ctx context.Context, req resource.Schema
 	applyEmptyLabelDefault(s.Attributes, "values")
 	applyEmptyLabelDefault(s.Attributes, "forecasted_values")
 	applyCostReportTokenMetadataDefaults(s.Attributes)
+	applyCloudwatchDimensionRequirements(s.Attributes)
 	resp.Schema = s
+}
+
+// applyCloudwatchDimensionRequirements rejects a CloudWatch dimension that omits
+// its name or value before create or update. OpenAPI leaves both attributes
+// optional, so an empty string still type-checks. An empty dimensions list stays valid.
+func applyCloudwatchDimensionRequirements(attrs map[string]schema.Attribute) {
+	cloudwatch, ok := attrs["cloudwatch_fields"].(schema.SingleNestedAttribute)
+	if !ok {
+		return
+	}
+	dimensions, ok := cloudwatch.Attributes["dimensions"].(schema.ListNestedAttribute)
+	if !ok {
+		return
+	}
+	dimensions.Description = cloudwatchDimensionRequirement
+	dimensions.MarkdownDescription = cloudwatchDimensionRequirement
+	for _, name := range []string{"name", "value"} {
+		field, ok := dimensions.NestedObject.Attributes[name].(schema.StringAttribute)
+		if !ok {
+			continue
+		}
+		field.Validators = append(field.Validators, cloudwatchDimensionFieldValidator{})
+		dimensions.NestedObject.Attributes[name] = field
+	}
+	cloudwatch.Attributes["dimensions"] = dimensions
+	attrs["cloudwatch_fields"] = cloudwatch
+}
+
+type cloudwatchDimensionFieldValidator struct{}
+
+func (cloudwatchDimensionFieldValidator) Description(context.Context) string {
+	return cloudwatchDimensionRequirement
+}
+
+func (cloudwatchDimensionFieldValidator) MarkdownDescription(context.Context) string {
+	return cloudwatchDimensionRequirement
+}
+
+func (cloudwatchDimensionFieldValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if !cloudwatchDimensionFieldBlank(req.ConfigValue) {
+		return
+	}
+	resp.Diagnostics.AddAttributeError(req.Path, "Invalid CloudWatch dimension", cloudwatchDimensionRequirement)
+}
+
+func cloudwatchDimensionFieldBlank(value basetypes.StringValue) bool {
+	if value.IsUnknown() {
+		return false
+	}
+	return value.IsNull() || strings.TrimSpace(value.ValueString()) == ""
 }
 
 func applyEmptyLabelDefault(attrs map[string]schema.Attribute, attrName string) {
