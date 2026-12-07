@@ -27,7 +27,6 @@ type teamResourceModelV0 struct {
 // (lists for user_emails, user_tokens, and workspace_tokens).
 func teamResourcePriorSchemaV0(ctx context.Context) *schema.Schema {
 	s := resource_team.TeamResourceSchema(ctx)
-	delete(s.Attributes, "workspace_access")
 	return &s
 }
 

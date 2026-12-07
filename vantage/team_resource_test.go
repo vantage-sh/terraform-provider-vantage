@@ -120,6 +120,21 @@ resource "vantage_team" "team" {
 }
 
 func TestTeamDefaultDashboardToken(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{"workspace_tokens", "workspace_tokens = [data.vantage_workspaces.test.workspaces[0].token]"},
+		{"workspace_access", `workspace_access = [{ workspace_token = data.vantage_workspaces.test.workspaces[0].token, role = "viewer" }]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testTeamDefaultDashboardToken(t, tc.config)
+		})
+	}
+}
+
+func testTeamDefaultDashboardToken(t *testing.T, workspaceConfig string) {
+	t.Helper()
 	rName := sdkacctest.RandStringFromCharSet(10, sdkacctest.CharSetAlphaNum)
 
 	resource.Test(t, resource.TestCase{
@@ -128,7 +143,7 @@ func TestTeamDefaultDashboardToken(t *testing.T) {
 		Steps: []resource.TestStep{
 			{
 				// create team with default_dashboard_token set
-				Config: testAccTeamWithDefaultDashboardToken(rName),
+				Config: testAccTeamWithDefaultDashboardToken(rName, workspaceConfig),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("vantage_team.team", "name", rName),
 					resource.TestCheckResourceAttrPair("vantage_team.team", "default_dashboard_token", "vantage_dashboard.test", "token"),
@@ -136,7 +151,7 @@ func TestTeamDefaultDashboardToken(t *testing.T) {
 			},
 			{
 				// update default_dashboard_token to a different dashboard
-				Config: testAccTeamWithUpdatedDefaultDashboardToken(rName),
+				Config: testAccTeamWithUpdatedDefaultDashboardToken(rName, workspaceConfig),
 				Check: resource.ComposeTestCheckFunc(
 					resource.TestCheckResourceAttr("vantage_team.team", "name", rName),
 					resource.TestCheckResourceAttrPair("vantage_team.team", "default_dashboard_token", "vantage_dashboard.test2", "token"),
@@ -154,7 +169,7 @@ func TestTeamDefaultDashboardToken(t *testing.T) {
 	})
 }
 
-func testAccTeamWithDefaultDashboardToken(title string) string {
+func testAccTeamWithDefaultDashboardToken(title, workspaceConfig string) string {
 	return fmt.Sprintf(`
 data "vantage_workspaces" "test" {}
 resource "vantage_dashboard" "test" {
@@ -164,13 +179,13 @@ resource "vantage_dashboard" "test" {
 resource "vantage_team" "team" {
 	name = %[1]q
 	description = ""
-	workspace_tokens = [data.vantage_workspaces.test.workspaces[0].token]
+	%[2]s
 	default_dashboard_token = vantage_dashboard.test.token
 }
-`, title)
+`, title, workspaceConfig)
 }
 
-func testAccTeamWithUpdatedDefaultDashboardToken(title string) string {
+func testAccTeamWithUpdatedDefaultDashboardToken(title, workspaceConfig string) string {
 	return fmt.Sprintf(`
 data "vantage_workspaces" "test" {}
 resource "vantage_dashboard" "test2" {
@@ -180,10 +195,10 @@ resource "vantage_dashboard" "test2" {
 resource "vantage_team" "team" {
 	name = %[1]q
 	description = ""
-	workspace_tokens = [data.vantage_workspaces.test.workspaces[0].token]
+	%[2]s
 	default_dashboard_token = vantage_dashboard.test2.token
 }
-`, title)
+`, title, workspaceConfig)
 }
 
 func TestTeamUserEmailsOrder(t *testing.T) {

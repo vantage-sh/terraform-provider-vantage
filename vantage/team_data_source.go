@@ -6,7 +6,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	teamsv2 "github.com/vantage-sh/vantage-go/vantagev2/vantage/teams"
 )
 
 var (
@@ -55,8 +54,10 @@ func (d *teamsDataSource) Metadata(ctx context.Context, req datasource.MetadataR
 func (d *teamsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var state teamsDataSourceModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &state)...)
-	params := teamsv2.NewGetTeamsParams()
-	out, err := d.client.V2.Teams.GetTeams(params, d.client.Auth)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	allTeams, err := fetchTeams(ctx, d.client)
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Unable to Get Vantage Teams",
@@ -65,8 +66,13 @@ func (d *teamsDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 		return
 	}
 
-	teams := []teamDataSourceModel{}
-	for _, team := range out.Payload.Teams {
+	teams := make([]teamDataSourceModel, 0, len(allTeams))
+	for _, team := range allTeams {
+		workspaceAccess, err := fetchTeamWorkspaceAccess(ctx, d.client, team.Token)
+		if err != nil {
+			handleError("Get Team Workspace Access", &resp.Diagnostics, err)
+			return
+		}
 		workspaceTokens, diag := types.SetValueFrom(ctx, types.StringType, team.WorkspaceTokens)
 		if diag.HasError() {
 			resp.Diagnostics.Append(diag...)
@@ -91,7 +97,7 @@ func (d *teamsDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 			Description:           types.StringPointerValue(team.Description),
 			DefaultDashboardToken: types.StringPointerValue(team.DefaultDashboardToken),
 			WorkspaceTokens:       workspaceTokens,
-			WorkspaceAccess:       teamWorkspaceAccessFromAPI(ctx, team.WorkspaceAccess, &resp.Diagnostics),
+			WorkspaceAccess:       teamWorkspaceAccessFromAPI(ctx, workspaceAccess, &resp.Diagnostics),
 			UserTokens:            userTokens,
 			UserEmails:            userEmails,
 		})

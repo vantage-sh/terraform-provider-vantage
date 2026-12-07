@@ -6,6 +6,8 @@
 
 * `vantage_team`: Add `workspace_access` to manage Workspace membership and `editor`/`viewer` access levels. It conflicts with `workspace_tokens`; an empty set removes all Workspace access. Existing `workspace_tokens` configurations continue to work, and both attributes are populated in state.
 * `vantage_teams`: Expose each Team's Workspace access levels.
+* `vantage_team_managed_account_access`: Manage explicit `allowed` or `denied` access to a Managed Account for a Team on an MSP account.
+* `vantage_team_managed_accounts`: List a Team's explicit Managed Account access settings.
 
 ### Breaking Changes
 

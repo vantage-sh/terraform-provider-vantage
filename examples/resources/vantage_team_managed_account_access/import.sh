@@ -1,0 +1,1 @@
+terraform import vantage_team_managed_account_access.example team_abcd1234/acct_abcd1234

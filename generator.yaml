@@ -332,6 +332,27 @@ resources:
             description: The token of the team
         aliases:
           team_token: token
+  team_managed_account_access:
+    create:
+      path: /teams/{team_token}/managed_accounts
+      method: POST
+    read:
+      path: /teams/{team_token}/managed_accounts
+      method: GET
+    update:
+      path: /teams/{team_token}/managed_accounts/{managed_account_token}
+      method: PUT
+    delete:
+      path: /teams/{team_token}/managed_accounts/{managed_account_token}
+      method: DELETE
+    schema:
+      ignores:
+        - created_at
+        - limit
+        - links
+        - managed_accounts
+        - name
+        - page
   virtual_tag_config:
     create:
       path: /virtual_tag_configs
@@ -579,6 +600,15 @@ data_sources:
         - links
         - page
         - q
+  team_managed_accounts:
+    read:
+      path: /teams/{team_token}/managed_accounts
+      method: GET
+    schema:
+      ignores:
+        - limit
+        - links
+        - page
   dashboard_notifications:
     read:
       path: /dashboard_notifications

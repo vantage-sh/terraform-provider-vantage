@@ -3,9 +3,12 @@ package vantage
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -34,10 +37,14 @@ func teamTestModel() teamResourceModel {
 	}
 }
 
-func teamTestAccess(t *testing.T, access ...*modelsv2.TeamWorkspaceAccess) types.Set {
+func teamTestAccess(t *testing.T, access ...*modelsv2.TeamWorkspace) types.Set {
 	t.Helper()
 	var diags diag.Diagnostics
-	value := teamWorkspaceAccessFromAPI(context.Background(), access, &diags)
+	roles := make(map[string]string, len(access))
+	for _, entry := range access {
+		roles[entry.WorkspaceToken] = entry.Role
+	}
+	value := teamWorkspaceAccessFromAPI(context.Background(), roles, &diags)
 	if diags.HasError() {
 		t.Fatal(diags)
 	}
@@ -46,215 +53,188 @@ func teamTestAccess(t *testing.T, access ...*modelsv2.TeamWorkspaceAccess) types
 
 func TestTeamWorkspaceAccessRequests(t *testing.T) {
 	ctx := context.Background()
-	initial := []*modelsv2.TeamWorkspaceAccess{
-		{WorkspaceToken: "wrkspc_a", Role: "editor"},
-		{WorkspaceToken: "wrkspc_b", Role: "viewer"},
-	}
-	for _, operation := range []string{"create", "update"} {
-		for _, mode := range []string{"access", "role change", "remove", "clear access", "legacy", "clear legacy", "omitted", "omitted empty", "omitted null", "name only access", "name only legacy", "clear user tokens", "clear user emails", "user tokens", "user emails", "users omitted"} {
-			t.Run(operation+"/"+mode, func(t *testing.T) {
-				config := teamTestModel()
-				plan := teamTestModel()
-				plan.WorkspaceAccess = teamTestAccess(t, initial...)
-				plan.WorkspaceTokens = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("wrkspc_a"), types.StringValue("wrkspc_b")})
-				priorModel := plan
-				expected := initial
-				var expectedAccess any
-				var expectedTokens any
-				expectedUserTokens := []any{}
-				expectedUserEmails := []any{}
-				switch mode {
-				case "access":
-					config.WorkspaceAccess = teamTestAccess(t, initial...)
-					expectedAccess = []any{
-						map[string]any{"workspace_token": "wrkspc_a", "role": "editor"},
-						map[string]any{"workspace_token": "wrkspc_b", "role": "viewer"},
-					}
-				case "role change":
-					expected = []*modelsv2.TeamWorkspaceAccess{{WorkspaceToken: "wrkspc_a", Role: "viewer"}, initial[1]}
-					config.WorkspaceAccess = teamTestAccess(t, expected...)
-					expectedAccess = []any{
-						map[string]any{"workspace_token": "wrkspc_a", "role": "viewer"},
-						map[string]any{"workspace_token": "wrkspc_b", "role": "viewer"},
-					}
-				case "remove":
-					expected = initial[1:]
-					config.WorkspaceAccess = teamTestAccess(t, expected...)
-					expectedAccess = []any{map[string]any{"workspace_token": "wrkspc_b", "role": "viewer"}}
-				case "clear access":
-					expected = nil
-					config.WorkspaceAccess = teamTestAccess(t)
-					expectedAccess = []any{}
-				case "legacy":
-					config.WorkspaceTokens = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("wrkspc_a")})
-					expectedTokens = []any{"wrkspc_a"}
-					expected = initial[:1]
-				case "clear legacy":
-					config.WorkspaceTokens = types.SetValueMust(types.StringType, nil)
-					expectedTokens = []any{}
-					expected = nil
-				case "omitted empty", "omitted null":
-					priorModel.WorkspaceTokens = types.SetValueMust(types.StringType, nil)
-					if mode == "omitted null" {
-						priorModel.WorkspaceTokens = types.SetNull(types.StringType)
-					}
-					expected = nil
-				case "name only access":
-					config.WorkspaceAccess = plan.WorkspaceAccess
-					expectedAccess = []any{
-						map[string]any{"workspace_token": "wrkspc_a", "role": "editor"},
-						map[string]any{"workspace_token": "wrkspc_b", "role": "viewer"},
-					}
-				case "name only legacy":
-					config.WorkspaceTokens = plan.WorkspaceTokens
-					expectedTokens = []any{"wrkspc_a", "wrkspc_b"}
-				case "clear user tokens", "clear user emails", "user tokens", "user emails", "users omitted":
-					priorModel.UserTokens = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("usr_existing")})
-					priorModel.UserEmails = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("existing@example.com")})
-					switch mode {
-					case "clear user tokens":
-						config.UserTokens = types.SetValueMust(types.StringType, nil)
-						plan.UserEmails = types.SetUnknown(types.StringType)
-					case "clear user emails":
-						config.UserEmails = types.SetValueMust(types.StringType, nil)
-						plan.UserTokens = types.SetUnknown(types.StringType)
-					case "user tokens":
-						config.UserTokens = priorModel.UserTokens
-						plan.UserEmails = types.SetUnknown(types.StringType)
-						expectedUserTokens = []any{"usr_existing"}
-					case "user emails":
-						config.UserEmails = priorModel.UserEmails
-						plan.UserTokens = types.SetUnknown(types.StringType)
-						expectedUserEmails = []any{"existing@example.com"}
-					case "users omitted":
-						if operation == "update" {
-							expectedUserTokens = []any{"usr_existing"}
-						}
-					}
-				}
-				if config.WorkspaceAccess.IsNull() && config.WorkspaceTokens.IsNull() {
-					plan.WorkspaceTokens = types.SetUnknown(types.StringType)
-					plan.WorkspaceAccess = types.SetUnknown(teamWorkspaceAccessType())
-					if operation == "update" {
-						expectedTokens = []any{}
-						for _, token := range priorModel.WorkspaceTokens.Elements() {
-							expectedTokens = append(expectedTokens.([]any), token.(types.String).ValueString())
-						}
-					} else {
-						expected = nil
-					}
-				}
-				if mode == "name only access" || mode == "name only legacy" || mode == "omitted" {
-					config.Name = types.StringValue("renamed")
-					plan.Name = config.Name
-				}
-				if !config.WorkspaceAccess.IsNull() {
-					plan.WorkspaceAccess = config.WorkspaceAccess
-				}
-				if !config.WorkspaceTokens.IsNull() {
-					plan.WorkspaceTokens = config.WorkspaceTokens
-				}
-				if !config.UserTokens.IsNull() {
-					plan.UserTokens = config.UserTokens
-				}
-				if !config.UserEmails.IsNull() {
-					plan.UserEmails = config.UserEmails
-				}
-				called := false
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-					called = true
-					var body map[string]any
+	initial := map[string]string{"wrkspc_a": "editor", "wrkspc_b": "viewer"}
+	for _, tc := range []struct {
+		name     string
+		create   bool
+		desired  map[string]string
+		bulk     []string
+		want     map[string]string
+		requests []string
+	}{
+		{name: "create", create: true, desired: initial, bulk: []string{}, want: initial, requests: []string{"POST /workspaces wrkspc_a editor", "POST /workspaces wrkspc_b viewer"}},
+		{name: "rename", desired: initial, want: initial},
+		{name: "omitted", want: initial},
+		{name: "replace", desired: map[string]string{"wrkspc_a": "viewer", "wrkspc_c": "viewer"}, want: map[string]string{"wrkspc_a": "viewer", "wrkspc_c": "viewer"},
+			requests: []string{"DELETE /workspaces/wrkspc_b", "PUT /workspaces/wrkspc_a viewer", "POST /workspaces wrkspc_c viewer"}},
+		{name: "clear access", desired: map[string]string{}, want: map[string]string{}, requests: []string{"DELETE /workspaces/wrkspc_a", "DELETE /workspaces/wrkspc_b"}},
+		{name: "legacy tokens", bulk: []string{"wrkspc_b", "wrkspc_c"}, want: map[string]string{"wrkspc_b": "viewer", "wrkspc_c": "editor"}},
+		{name: "clear legacy tokens", bulk: []string{}, want: map[string]string{}},
+		{name: "partial failure", create: true, desired: initial, bulk: []string{}, want: map[string]string{"wrkspc_a": "editor"}, requests: []string{"POST /workspaces wrkspc_a editor", "POST /workspaces wrkspc_b viewer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := maps.Clone(initial)
+			if tc.create {
+				current = make(map[string]string)
+			}
+			var requests []string
+			const teamPath = "/v2/teams/team_test"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch req.Method + " " + req.URL.Path {
+				case "POST /v2/teams", "PUT " + teamPath:
+					var body map[string]json.RawMessage
 					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 						t.Error(err)
+						return
 					}
-					for _, key := range []string{"workspace_tokens", "workspace_access", "user_tokens", "user_emails"} {
-						if _, ok := body[key]; !ok {
-							t.Errorf("%s missing from request", key)
+					if _, ok := body["workspace_access"]; ok {
+						t.Error("workspace_access was sent to the team endpoint")
+					}
+					if body["description"] == nil || string(body["description"]) != `""` {
+						t.Errorf("description = %s, want explicit empty string", body["description"])
+					}
+					raw, exists := body["workspace_tokens"]
+					if exists != (tc.bulk != nil) {
+						t.Errorf("workspace_tokens presence = %t, want %t", exists, tc.bulk != nil)
+					}
+					if exists {
+						var tokens []string
+						if err := json.Unmarshal(raw, &tokens); err != nil || !reflect.DeepEqual(tokens, tc.bulk) {
+							t.Errorf("workspace_tokens = %s, want %v", raw, tc.bulk)
 						}
-					}
-					if !reflect.DeepEqual(body["workspace_access"], expectedAccess) {
-						t.Errorf("workspace_access = %#v, want %#v", body["workspace_access"], expectedAccess)
-					}
-					if !reflect.DeepEqual(body["workspace_tokens"], expectedTokens) {
-						t.Errorf("workspace_tokens = %#v, want %#v", body["workspace_tokens"], expectedTokens)
-					}
-					for key, want := range map[string][]any{"user_tokens": expectedUserTokens, "user_emails": expectedUserEmails} {
-						if !reflect.DeepEqual(body[key], want) {
-							t.Errorf("%s = %#v, want %#v", key, body[key], want)
+						updated := make(map[string]string)
+						for _, token := range tokens {
+							role, retained := current[token]
+							if !retained {
+								role = "editor"
+							}
+							updated[token] = role
 						}
+						current = updated
 					}
-					if body["name"] != plan.Name.ValueString() {
-						t.Errorf("name = %#v, want %q", body["name"], plan.Name.ValueString())
-					}
-					tokens := []string{}
-					for _, entry := range expected {
-						tokens = append(tokens, entry.WorkspaceToken)
-					}
-					w.Header().Set("Content-Type", "application/json")
-					if operation == "create" {
+					if tc.create {
 						w.WriteHeader(http.StatusCreated)
 					}
 					json.NewEncoder(w).Encode(&modelsv2.Team{
-						Name: plan.Name.ValueString(), Token: "team_test", WorkspaceAccess: expected,
-						WorkspaceTokens: tokens, UserTokens: []string{}, UserEmails: []string{},
+						Name: "test", Token: "team_test", WorkspaceTokens: slices.Sorted(maps.Keys(current)),
+						UserTokens: []string{}, UserEmails: []string{},
 					})
-				}))
-				defer server.Close()
-				schema := teamResourceSchemaV1(ctx)
-				planned := tfsdk.Plan{Schema: schema}
-				configured := tfsdk.State{Schema: schema}
-				prior := tfsdk.State{Schema: schema}
-				if d := planned.Set(ctx, &plan); d.HasError() {
-					t.Fatal(d)
-				}
-				if d := configured.Set(ctx, &config); d.HasError() {
-					t.Fatal(d)
-				}
-				if d := prior.Set(ctx, &priorModel); d.HasError() {
-					t.Fatal(d)
-				}
-				r := TeamResource{client: clientForServer(t, server.URL)}
-				var state tfsdk.State
-				if operation == "create" {
-					resp := resource.CreateResponse{State: tfsdk.State{Schema: schema}}
-					r.Create(ctx, resource.CreateRequest{Config: tfsdk.Config{Schema: schema, Raw: configured.Raw}, Plan: planned}, &resp)
-					if resp.Diagnostics.HasError() {
-						t.Fatal(resp.Diagnostics)
+				case "GET " + teamPath + "/workspaces":
+					entries := make([]*modelsv2.TeamWorkspace, 0, len(current))
+					for token, role := range current {
+						entries = append(entries, &modelsv2.TeamWorkspace{WorkspaceToken: token, Role: role})
 					}
-					state = resp.State
-				} else {
-					resp := resource.UpdateResponse{State: tfsdk.State{Schema: schema}}
-					r.Update(ctx, resource.UpdateRequest{Config: tfsdk.Config{Schema: schema, Raw: configured.Raw}, Plan: planned, State: prior}, &resp)
-					if resp.Diagnostics.HasError() {
-						t.Fatal(resp.Diagnostics)
+					json.NewEncoder(w).Encode(&modelsv2.TeamWorkspaceList{Workspaces: entries})
+				default:
+					suffix := strings.TrimPrefix(req.URL.Path, teamPath)
+					request := req.Method + " " + suffix
+					if req.Method == http.MethodDelete {
+						requests = append(requests, request)
+						delete(current, strings.TrimPrefix(suffix, "/workspaces/"))
+						w.WriteHeader(http.StatusNoContent)
+						return
 					}
-					state = resp.State
+					var body struct {
+						Role  string `json:"role"`
+						Token string `json:"workspace_token"`
+					}
+					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+						t.Error(err)
+						return
+					}
+					if req.Method == http.MethodPost {
+						request += " " + body.Token
+					} else {
+						body.Token = strings.TrimPrefix(suffix, "/workspaces/")
+					}
+					requests = append(requests, request+" "+body.Role)
+					if tc.name == "partial failure" && body.Token == "wrkspc_b" {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						w.Write([]byte(`{"errors":["Workspace unavailable"]}`))
+						return
+					}
+					current[body.Token] = body.Role
+					if req.Method == http.MethodPost {
+						w.WriteHeader(http.StatusCreated)
+					}
+					json.NewEncoder(w).Encode(&modelsv2.TeamWorkspace{WorkspaceToken: body.Token, Role: body.Role})
 				}
-				if !called {
-					t.Fatal("API was not called")
-				}
-				var result teamResourceModel
-				if d := state.Get(ctx, &result); d.HasError() {
-					t.Fatal(d)
-				}
-				if !result.WorkspaceAccess.Equal(teamTestAccess(t, expected...)) {
-					t.Fatalf("unexpected access state: %v", result.WorkspaceAccess)
-				}
-			})
-		}
+			}))
+			defer server.Close()
+
+			model := teamTestModel()
+			var diags diag.Diagnostics
+			if tc.desired != nil {
+				model.WorkspaceAccess = teamWorkspaceAccessFromAPI(ctx, tc.desired, &diags)
+			} else if tc.bulk != nil && !tc.create {
+				var conversionDiags diag.Diagnostics
+				model.WorkspaceTokens, conversionDiags = types.SetValueFrom(ctx, types.StringType, tc.bulk)
+				diags.Append(conversionDiags...)
+			}
+			schema := teamResourceSchemaV1(ctx)
+			config := tfsdk.State{Schema: schema}
+			plan := tfsdk.Plan{Schema: schema}
+			prior := tfsdk.State{Schema: schema}
+			priorModel := teamTestModel()
+			diags.Append(config.Set(ctx, &model)...)
+			diags.Append(plan.Set(ctx, &model)...)
+			diags.Append(prior.Set(ctx, &priorModel)...)
+			if diags.HasError() {
+				t.Fatal(diags)
+			}
+
+			configValue := tfsdk.Config{Schema: schema, Raw: config.Raw}
+			r := TeamResource{client: clientForServer(t, server.URL)}
+			var state tfsdk.State
+			if tc.create {
+				resp := resource.CreateResponse{State: tfsdk.State{Schema: schema}}
+				r.Create(ctx, resource.CreateRequest{Config: configValue, Plan: plan}, &resp)
+				state, diags = resp.State, resp.Diagnostics
+			} else {
+				resp := resource.UpdateResponse{State: tfsdk.State{Schema: schema}}
+				r.Update(ctx, resource.UpdateRequest{Config: configValue, Plan: plan, State: prior}, &resp)
+				state, diags = resp.State, resp.Diagnostics
+			}
+			if diags.HasError() != (tc.name == "partial failure") {
+				t.Fatalf("unexpected diagnostics: %v", diags)
+			}
+			if !slices.Equal(requests, tc.requests) {
+				t.Fatalf("nested writes = %v, want %v", requests, tc.requests)
+			}
+			var result teamResourceModel
+			if d := state.Get(ctx, &result); d.HasError() {
+				t.Fatal(d)
+			}
+			wantAccess := teamWorkspaceAccessFromAPI(ctx, tc.want, &diags)
+			if !result.WorkspaceAccess.Equal(wantAccess) || result.Token.ValueString() != "team_test" {
+				t.Fatalf("unexpected state: %#v", result)
+			}
+		})
 	}
 }
 
 func TestTeamWorkspaceAccessReadAndImport(t *testing.T) {
 	ctx := context.Background()
-	access := []*modelsv2.TeamWorkspaceAccess{{WorkspaceToken: "wrkspc_b", Role: "viewer"}, {WorkspaceToken: "wrkspc_a", Role: "editor"}}
-	team := &modelsv2.Team{Name: "test", Token: "team_test", WorkspaceAccess: access, WorkspaceTokens: []string{"wrkspc_b", "wrkspc_a"}, UserTokens: []string{}, UserEmails: []string{}}
+	access := []*modelsv2.TeamWorkspace{{WorkspaceToken: "wrkspc_b", Role: "viewer"}, {WorkspaceToken: "wrkspc_a", Role: "editor"}}
+	team := &modelsv2.Team{Name: "test", Token: "team_test", WorkspaceTokens: []string{"wrkspc_b", "wrkspc_a"}, UserTokens: []string{}, UserEmails: []string{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if req.URL.Path == "/v2/teams" {
+		switch req.URL.Path {
+		case "/v2/teams":
 			json.NewEncoder(w).Encode(&modelsv2.Teams{Teams: []*modelsv2.Team{team}})
-		} else {
+		case "/v2/teams/team_test":
 			json.NewEncoder(w).Encode(team)
+		case "/v2/teams/team_test/workspaces":
+			if req.URL.Query().Get("page") == "2" {
+				json.NewEncoder(w).Encode(&modelsv2.TeamWorkspaceList{Workspaces: access[1:]})
+			} else {
+				next := "/v2/teams/team_test/workspaces?page=2"
+				json.NewEncoder(w).Encode(&modelsv2.TeamWorkspaceList{Workspaces: access[:1], Links: &modelsv2.Links{Next: &next}})
+			}
+		default:
+			t.Errorf("unexpected path: %s", req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
@@ -372,7 +352,7 @@ func TestTeamWorkspaceAccessPlans(t *testing.T) {
 	priorModel.UserTokens = types.SetValueMust(types.StringType, nil)
 	priorModel.UserEmails = types.SetValueMust(types.StringType, nil)
 	priorModel.WorkspaceTokens = types.SetValueMust(types.StringType, []attr.Value{types.StringValue("wrkspc_a")})
-	priorModel.WorkspaceAccess = teamTestAccess(t, &modelsv2.TeamWorkspaceAccess{WorkspaceToken: "wrkspc_a", Role: "editor"})
+	priorModel.WorkspaceAccess = teamTestAccess(t, &modelsv2.TeamWorkspace{WorkspaceToken: "wrkspc_a", Role: "editor"})
 	stateValue := func(model teamResourceModel) (tfsdk.State, *tfprotov6.DynamicValue) {
 		state := tfsdk.State{Schema: schema}
 		if diags := state.Set(ctx, &model); diags.HasError() {
@@ -397,7 +377,7 @@ func TestTeamWorkspaceAccessPlans(t *testing.T) {
 			case "legacy unchanged":
 				config.WorkspaceTokens = priorModel.WorkspaceTokens
 			case "access role changed":
-				config.WorkspaceAccess = teamTestAccess(t, &modelsv2.TeamWorkspaceAccess{WorkspaceToken: "wrkspc_a", Role: "viewer"})
+				config.WorkspaceAccess = teamTestAccess(t, &modelsv2.TeamWorkspace{WorkspaceToken: "wrkspc_a", Role: "viewer"})
 				proposed.WorkspaceAccess = config.WorkspaceAccess
 			case "access cleared":
 				config.WorkspaceAccess = teamTestAccess(t)
