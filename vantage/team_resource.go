@@ -22,6 +22,7 @@ var (
 	_ resource.Resource                 = (*TeamResource)(nil)
 	_ resource.ResourceWithConfigure    = (*TeamResource)(nil)
 	_ resource.ResourceWithImportState  = (*TeamResource)(nil)
+	_ resource.ResourceWithModifyPlan   = (*TeamResource)(nil)
 	_ resource.ResourceWithUpgradeState = (*TeamResource)(nil)
 )
 
@@ -54,6 +55,19 @@ func (r *TeamResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = teamResourceSchemaV1(ctx)
+}
+
+func (r TeamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var config, state teamResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || config.WorkspaceAccess.IsNull() {
+		return
+	}
+	state.checkWorkspaceVisibility(ctx, &resp.Diagnostics)
 }
 
 // UpgradeState converts prior schema versions to the current schema version.
@@ -243,8 +257,7 @@ func (r TeamResource) Create(ctx context.Context, req resource.CreateRequest, re
 		data.UserEmails = userEmailsValue
 	}
 
-	r.setWorkspaceState(ctx, data, out.Payload.WorkspaceTokens, workspaceAccess, &resp.Diagnostics)
-	r.setDeferredDefaultDashboard(ctx, data, deferredDashboard, &resp.Diagnostics)
+	r.setWorkspaceState(ctx, data, out.Payload.WorkspaceTokens, workspaceAccess, deferredDashboard, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -299,7 +312,7 @@ func (r TeamResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		state.Role = types.StringValue("editor")
 	}
 
-	r.setWorkspaceState(ctx, state, out.Payload.WorkspaceTokens, nil, &resp.Diagnostics)
+	r.setWorkspaceState(ctx, state, out.Payload.WorkspaceTokens, nil, nil, &resp.Diagnostics)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -321,6 +334,9 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 	workspaceAccess, workspaceTokens := data.workspacePayload(ctx, config, &resp.Diagnostics)
+	if workspaceAccess != nil {
+		state.checkWorkspaceVisibility(ctx, &resp.Diagnostics)
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -425,8 +441,7 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	}
 	data.UserEmails = userEmailsValue
 	data.Id = types.StringValue(out.Payload.Token)
-	r.setWorkspaceState(ctx, data, out.Payload.WorkspaceTokens, workspaceAccess, &resp.Diagnostics)
-	r.setDeferredDefaultDashboard(ctx, data, deferredDashboard, &resp.Diagnostics)
+	r.setWorkspaceState(ctx, data, out.Payload.WorkspaceTokens, workspaceAccess, deferredDashboard, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 

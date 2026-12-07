@@ -68,10 +68,13 @@ func (d *teamsDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 
 	teams := make([]teamDataSourceModel, 0, len(allTeams))
 	for _, team := range allTeams {
-		workspaceAccess, err := fetchTeamWorkspaceAccess(ctx, d.client, team.Token)
-		if err != nil {
-			handleError("Get Team Workspace Access", &resp.Diagnostics, err)
-			return
+		var workspaceAccess map[string]string
+		if len(team.WorkspaceTokens) > 0 {
+			workspaceAccess, err = fetchTeamWorkspaceAccess(ctx, d.client, team.Token)
+			if err != nil {
+				handleError("Get Team Workspace Access", &resp.Diagnostics, err)
+				return
+			}
 		}
 		workspaceTokens, diag := types.SetValueFrom(ctx, types.StringType, team.WorkspaceTokens)
 		if diag.HasError() {

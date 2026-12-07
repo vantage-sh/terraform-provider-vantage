@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -55,14 +56,17 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 	ctx := context.Background()
 	initial := map[string]string{"wrkspc_a": "editor", "wrkspc_b": "viewer"}
 	for _, tc := range []struct {
-		name     string
-		create   bool
-		desired  map[string]string
-		bulk     []string
-		want     map[string]string
-		requests []string
+		name               string
+		create             bool
+		desired            map[string]string
+		bulk               []string
+		want               map[string]string
+		requests           []string
+		dashboardWorkspace string
+		wantError          string
 	}{
 		{name: "create", create: true, desired: initial, bulk: []string{}, want: initial, requests: []string{"POST /workspaces wrkspc_a editor", "POST /workspaces wrkspc_b viewer"}},
+		{name: "create empty", create: true, desired: map[string]string{}, bulk: []string{}, want: map[string]string{}},
 		{name: "rename", desired: initial, want: initial},
 		{name: "omitted", want: initial},
 		{name: "replace", desired: map[string]string{"wrkspc_a": "viewer", "wrkspc_c": "viewer"}, want: map[string]string{"wrkspc_a": "viewer", "wrkspc_c": "viewer"},
@@ -70,7 +74,11 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 		{name: "clear access", desired: map[string]string{}, want: map[string]string{}, requests: []string{"DELETE /workspaces/wrkspc_a", "DELETE /workspaces/wrkspc_b"}},
 		{name: "legacy tokens", bulk: []string{"wrkspc_b", "wrkspc_c"}, want: map[string]string{"wrkspc_b": "viewer", "wrkspc_c": "editor"}},
 		{name: "clear legacy tokens", bulk: []string{}, want: map[string]string{}},
-		{name: "partial failure", create: true, desired: initial, bulk: []string{}, want: map[string]string{"wrkspc_a": "editor"}, requests: []string{"POST /workspaces wrkspc_a editor", "POST /workspaces wrkspc_b viewer"}},
+		{name: "partial failure", create: true, desired: initial, bulk: []string{}, want: map[string]string{"wrkspc_a": "editor"}, requests: []string{"POST /workspaces wrkspc_a editor", "POST /workspaces wrkspc_b viewer"}, wantError: "Workspace unavailable"},
+		{name: "move default dashboard", dashboardWorkspace: "wrkspc_c", desired: map[string]string{"wrkspc_c": "viewer"}, want: map[string]string{"wrkspc_c": "viewer"},
+			requests: []string{"GET /dashboards/dshbrd_new", "POST /workspaces wrkspc_c viewer", "PUT default dashboard", "DELETE /workspaces/wrkspc_a", "DELETE /workspaces/wrkspc_b"}},
+		{name: "dashboard belongs to removed workspace", dashboardWorkspace: "wrkspc_a", desired: map[string]string{"wrkspc_c": "viewer"}, want: initial,
+			requests: []string{"GET /dashboards/dshbrd_new"}, wantError: "must be included in workspace_access"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := maps.Clone(initial)
@@ -78,6 +86,11 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 				current = make(map[string]string)
 			}
 			var requests []string
+			var dashboard *string
+			if tc.dashboardWorkspace != "" {
+				oldDashboard := "dshbrd_old"
+				dashboard = &oldDashboard
+			}
 			const teamPath = "/v2/teams/team_test"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
@@ -86,6 +99,18 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 					var body map[string]json.RawMessage
 					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 						t.Error(err)
+						return
+					}
+					if tc.dashboardWorkspace != "" && body["default_dashboard_token"] != nil {
+						requests = append(requests, "PUT default dashboard")
+						if _, joined := current[tc.dashboardWorkspace]; !joined {
+							t.Error("dashboard's Workspace must be added before the dashboard is set")
+							w.WriteHeader(http.StatusUnprocessableEntity)
+							return
+						}
+						newDashboard := "dshbrd_new"
+						dashboard = &newDashboard
+						json.NewEncoder(w).Encode(&modelsv2.Team{DefaultDashboardToken: dashboard})
 						return
 					}
 					if _, ok := body["workspace_access"]; ok {
@@ -118,8 +143,12 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 					}
 					json.NewEncoder(w).Encode(&modelsv2.Team{
 						Name: "test", Token: "team_test", WorkspaceTokens: slices.Sorted(maps.Keys(current)),
-						UserTokens: []string{}, UserEmails: []string{},
+						DefaultDashboardToken: dashboard,
+						UserTokens:            []string{}, UserEmails: []string{},
 					})
+				case "GET /v2/dashboards/dshbrd_new":
+					requests = append(requests, "GET /dashboards/dshbrd_new")
+					json.NewEncoder(w).Encode(&modelsv2.Dashboard{WorkspaceToken: tc.dashboardWorkspace})
 				case "GET " + teamPath + "/workspaces":
 					entries := make([]*modelsv2.TeamWorkspace, 0, len(current))
 					for token, role := range current {
@@ -131,7 +160,13 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 					request := req.Method + " " + suffix
 					if req.Method == http.MethodDelete {
 						requests = append(requests, request)
-						delete(current, strings.TrimPrefix(suffix, "/workspaces/"))
+						token := strings.TrimPrefix(suffix, "/workspaces/")
+						if token == "wrkspc_a" && dashboard != nil && *dashboard == "dshbrd_old" {
+							t.Error("old dashboard must be replaced before removing its Workspace")
+							w.WriteHeader(http.StatusUnprocessableEntity)
+							return
+						}
+						delete(current, token)
 						w.WriteHeader(http.StatusNoContent)
 						return
 					}
@@ -164,6 +199,9 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 			defer server.Close()
 
 			model := teamTestModel()
+			if tc.dashboardWorkspace != "" {
+				model.DefaultDashboardToken = types.StringValue("dshbrd_new")
+			}
 			var diags diag.Diagnostics
 			if tc.desired != nil {
 				model.WorkspaceAccess = teamWorkspaceAccessFromAPI(ctx, tc.desired, &diags)
@@ -196,8 +234,11 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 				r.Update(ctx, resource.UpdateRequest{Config: configValue, Plan: plan, State: prior}, &resp)
 				state, diags = resp.State, resp.Diagnostics
 			}
-			if diags.HasError() != (tc.name == "partial failure") {
+			if diags.HasError() != (tc.wantError != "") {
 				t.Fatalf("unexpected diagnostics: %v", diags)
+			}
+			if tc.wantError != "" && !strings.Contains(diags.Errors()[0].Detail(), tc.wantError) {
+				t.Fatalf("diagnostics %v do not contain %q", diags, tc.wantError)
 			}
 			if !slices.Equal(requests, tc.requests) {
 				t.Fatalf("nested writes = %v, want %v", requests, tc.requests)
@@ -210,6 +251,13 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 			if !result.WorkspaceAccess.Equal(wantAccess) || result.Token.ValueString() != "team_test" {
 				t.Fatalf("unexpected state: %#v", result)
 			}
+			wantTokens, conversionDiags := types.SetValueFrom(ctx, types.StringType, slices.AppendSeq([]string{}, maps.Keys(tc.want)))
+			if conversionDiags.HasError() || !result.WorkspaceTokens.Equal(wantTokens) {
+				t.Fatalf("workspace_tokens = %v, want %v", result.WorkspaceTokens, wantTokens)
+			}
+			if dashboard != nil && result.DefaultDashboardToken.ValueString() != *dashboard {
+				t.Fatalf("default_dashboard_token = %v, want %s", result.DefaultDashboardToken, *dashboard)
+			}
 		})
 	}
 }
@@ -218,11 +266,14 @@ func TestTeamWorkspaceAccessReadAndImport(t *testing.T) {
 	ctx := context.Background()
 	access := []*modelsv2.TeamWorkspace{{WorkspaceToken: "wrkspc_b", Role: "viewer"}, {WorkspaceToken: "wrkspc_a", Role: "editor"}}
 	team := &modelsv2.Team{Name: "test", Token: "team_test", WorkspaceTokens: []string{"wrkspc_b", "wrkspc_a"}, UserTokens: []string{}, UserEmails: []string{}}
+	emptyTeam := &modelsv2.Team{Name: "empty", Token: "team_empty", WorkspaceTokens: []string{}, UserTokens: []string{}, UserEmails: []string{}}
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		switch req.URL.Path {
 		case "/v2/teams":
-			json.NewEncoder(w).Encode(&modelsv2.Teams{Teams: []*modelsv2.Team{team}})
+			json.NewEncoder(w).Encode(&modelsv2.Teams{Teams: []*modelsv2.Team{team, emptyTeam}})
 		case "/v2/teams/team_test":
 			json.NewEncoder(w).Encode(team)
 		case "/v2/teams/team_test/workspaces":
@@ -273,6 +324,7 @@ func TestTeamWorkspaceAccessReadAndImport(t *testing.T) {
 		t.Fatal(diags)
 	}
 	config.Raw = raw.Raw
+	requests.Store(0)
 	d.Read(ctx, datasource.ReadRequest{Config: config}, &resp)
 	if resp.Diagnostics.HasError() {
 		t.Fatal(resp.Diagnostics)
@@ -281,8 +333,76 @@ func TestTeamWorkspaceAccessReadAndImport(t *testing.T) {
 	if diags := resp.State.Get(ctx, &teams); diags.HasError() {
 		t.Fatal(diags)
 	}
-	if len(teams.Teams) != 1 || !teams.Teams[0].WorkspaceAccess.Equal(result.WorkspaceAccess) {
+	if len(teams.Teams) != 2 || !teams.Teams[0].WorkspaceAccess.Equal(result.WorkspaceAccess) ||
+		!teams.Teams[1].WorkspaceAccess.Equal(teamTestAccess(t)) {
 		t.Fatalf("unexpected data source access: %#v", teams)
+	}
+	if got := requests.Load(); got != 3 {
+		t.Fatalf("data source sent %d requests, want one Team list and two role pages", got)
+	}
+}
+
+func TestTeamWorkspaceAccessScopedPlan(t *testing.T) {
+	ctx := context.Background()
+	visible := &modelsv2.TeamWorkspace{WorkspaceToken: "wrkspc_a", Role: "viewer"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method + " " + req.URL.Path {
+		case "GET /v2/teams/team_test":
+			json.NewEncoder(w).Encode(&modelsv2.Team{
+				Name: "test", Token: "team_test", WorkspaceTokens: []string{"wrkspc_a", "wrkspc_b"},
+				UserTokens: []string{}, UserEmails: []string{},
+			})
+		case "GET /v2/teams/team_test/workspaces":
+			json.NewEncoder(w).Encode(&modelsv2.TeamWorkspaceList{Workspaces: []*modelsv2.TeamWorkspace{visible}})
+		default:
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	schema := teamResourceSchemaV1(ctx)
+	state := tfsdk.State{Schema: schema}
+	model := teamTestModel()
+	if diags := state.Set(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	r := TeamResource{client: clientForServer(t, server.URL)}
+	read := resource.ReadResponse{State: state}
+	r.Read(ctx, resource.ReadRequest{State: state}, &read)
+	if read.Diagnostics.HasError() {
+		t.Fatal(read.Diagnostics)
+	}
+	if diags := read.State.Get(ctx, &model); diags.HasError() {
+		t.Fatal(diags)
+	}
+	if len(model.WorkspaceTokens.Elements()) != 2 || !model.WorkspaceAccess.Equal(teamTestAccess(t, visible)) {
+		t.Fatalf("expected two Workspace tokens and one visible role, got %#v", model)
+	}
+
+	plan := tfsdk.Plan{Schema: schema, Raw: read.State.Raw}
+	for _, configured := range []bool{false, true} {
+		config := teamTestModel()
+		if configured {
+			config.WorkspaceAccess = model.WorkspaceAccess
+		}
+		if diags := state.Set(ctx, &config); diags.HasError() {
+			t.Fatal(diags)
+		}
+		req := resource.ModifyPlanRequest{
+			Config: tfsdk.Config{Schema: schema, Raw: state.Raw},
+			State:  read.State,
+			Plan:   plan,
+		}
+		resp := resource.ModifyPlanResponse{Plan: plan}
+		r.ModifyPlan(ctx, req, &resp)
+		if resp.Diagnostics.HasError() != configured {
+			t.Fatalf("workspace_access configured = %t, diagnostics: %v", configured, resp.Diagnostics)
+		}
+		if configured && resp.Diagnostics.Errors()[0].Summary() != "Incomplete Team Workspace Visibility" {
+			t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+		}
 	}
 }
 

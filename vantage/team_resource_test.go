@@ -423,6 +423,46 @@ func testAccTeamWorkspaceAccess(name, access string) string {
 	return testAccTeamWorkspaces(name, name, "workspace_access = "+access)
 }
 
+func TestAccVantageTeam_moveDefaultDashboard(t *testing.T) {
+	name := sdkacctest.RandStringFromCharSet(10, sdkacctest.CharSetAlphaNum)
+	config := func(workspace int) string {
+		return testAccTeamWorkspaces(name, name, fmt.Sprintf(`
+ workspace_access = [{ workspace_token = vantage_workspace.access[%[1]d].token, role = "viewer" }]
+ default_dashboard_token = vantage_dashboard.access[%[1]d].token
+`, workspace)) + `
+resource "vantage_dashboard" "access" {
+ count = 2
+ title = "Team Dashboard ${count.index}"
+ workspace_token = vantage_workspace.access[count.index].token
+}
+`
+	}
+	const team = "vantage_team.team"
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { acctest.PreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: config(0),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrPair(team, "default_dashboard_token", "vantage_dashboard.access.0", "token"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.0", "viewer"),
+				),
+			},
+			{
+				Config: config(1),
+				Check: resource.ComposeTestCheckFunc(
+					resource.TestCheckResourceAttrPair(team, "default_dashboard_token", "vantage_dashboard.access.1", "token"),
+					resource.TestCheckResourceAttr(team, "workspace_access.#", "1"),
+					resource.TestCheckResourceAttr(team, "workspace_tokens.#", "1"),
+					testAccCheckTeamWorkspaceAccess("vantage_workspace.access.1", "viewer"),
+				),
+			},
+			{Config: config(1), PlanOnly: true, ExpectNonEmptyPlan: false},
+		},
+	})
+}
+
 func testAccTeamWorkspaces(workspaceName, teamName, workspaceConfig string) string {
 	return fmt.Sprintf(`
 resource "vantage_workspace" "access" {

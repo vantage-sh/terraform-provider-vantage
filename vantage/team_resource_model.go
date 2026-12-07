@@ -15,6 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	modelsv2 "github.com/vantage-sh/vantage-go/vantagev2/models"
+	dashboardsv2 "github.com/vantage-sh/vantage-go/vantagev2/vantage/dashboards"
 	teamsv2 "github.com/vantage-sh/vantage-go/vantagev2/vantage/teams"
 )
 
@@ -122,25 +123,50 @@ func teamRequestBody(body any) teamsv2.ClientOption {
 	}
 }
 
-// The API validates that the dashboard is accessible to the Team, so assign
-// it after the nested Workspace operations have established access.
-func (r TeamResource) setDeferredDefaultDashboard(ctx context.Context, data *teamResourceModel, token *string, diags *diag.Diagnostics) {
-	if token == nil || diags.HasError() {
+func (m teamResourceModel) checkWorkspaceVisibility(ctx context.Context, diags *diag.Diagnostics) {
+	if m.WorkspaceAccess.IsNull() || m.WorkspaceAccess.IsUnknown() || m.WorkspaceTokens.IsNull() || m.WorkspaceTokens.IsUnknown() {
 		return
 	}
+	var entries []teamWorkspaceAccessModel
+	var tokens []string
+	diags.Append(m.WorkspaceAccess.ElementsAs(ctx, &entries, false)...)
+	diags.Append(m.WorkspaceTokens.ElementsAs(ctx, &tokens, false)...)
+	if diags.HasError() {
+		return
+	}
+	roles := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		roles[entry.WorkspaceToken.ValueString()] = entry.Role.ValueString()
+	}
+	checkWorkspaceVisibility(tokens, roles, diags)
+}
+
+// The Team response includes all Workspace tokens, while the roles endpoint
+// only includes Workspaces visible to the credential.
+func checkWorkspaceVisibility(tokens []string, roles map[string]string, diags *diag.Diagnostics) {
+	for _, token := range tokens {
+		if _, visible := roles[token]; !visible {
+			diags.AddAttributeError(path.Root("workspace_access"), "Incomplete Team Workspace Visibility",
+				"Terraform needs a credential that can read all of the Team's Workspace roles to manage workspace_access.")
+			return
+		}
+	}
+}
+
+func (r TeamResource) setTeamDefaultDashboard(ctx context.Context, data *teamResourceModel, token string) error {
 	body := struct {
 		DefaultDashboardToken string `json:"default_dashboard_token"`
-	}{DefaultDashboardToken: *token}
+	}{DefaultDashboardToken: token}
 	params := teamsv2.NewUpdateTeamParamsWithContext(ctx).WithTeamToken(data.Token.ValueString())
 	out, err := r.client.V2.Teams.UpdateTeam(params, r.client.Auth, teamRequestBody(body))
 	if err != nil {
-		handleError("Set Team Default Dashboard", diags, err)
-		return
+		return fmt.Errorf("set default dashboard: %w", err)
 	}
 	data.DefaultDashboardToken = nullableStringFromAPI(out.Payload.DefaultDashboardToken)
+	return nil
 }
 
-func (r TeamResource) setWorkspaceState(ctx context.Context, data *teamResourceModel, tokens []string, desired map[string]string, diags *diag.Diagnostics) {
+func (r TeamResource) setWorkspaceState(ctx context.Context, data *teamResourceModel, tokens []string, desired map[string]string, dashboard *string, diags *diag.Diagnostics) {
 	data.WorkspaceAccess = types.SetNull(teamWorkspaceAccessType())
 	if tokens == nil {
 		tokens = []string{}
@@ -156,29 +182,61 @@ func (r TeamResource) setWorkspaceState(ctx context.Context, data *teamResourceM
 	}
 
 	if desired != nil {
-		// The list can omit Workspaces outside the credential's scope.
-		var unlistedTokens []string
-		for _, token := range tokens {
-			if _, listed := current[token]; !listed {
-				unlistedTokens = append(unlistedTokens, token)
+		checkWorkspaceVisibility(tokens, current, diags)
+		if !diags.HasError() {
+			err = r.reconcileWorkspaceAccess(ctx, data, current, desired, dashboard)
+			// Keep successful changes in state if a later request fails.
+			reconciledTokens := slices.AppendSeq(make([]string, 0, len(current)), maps.Keys(current))
+			data.WorkspaceTokens, conversionDiags = types.SetValueFrom(ctx, types.StringType, reconciledTokens)
+			diags.Append(conversionDiags...)
+			if err != nil {
+				handleError("Update Team Workspace Access", diags, err)
 			}
-		}
-		err = r.reconcileWorkspaceAccess(ctx, data.Token.ValueString(), current, desired)
-		// Keep successful changes in state if a later request fails.
-		data.WorkspaceTokens, conversionDiags = types.SetValueFrom(ctx, types.StringType, append(unlistedTokens, slices.Sorted(maps.Keys(current))...))
-		diags.Append(conversionDiags...)
-		if err != nil {
-			handleError("Update Team Workspace Access", diags, err)
 		}
 	}
 	data.WorkspaceAccess = teamWorkspaceAccessFromAPI(ctx, current, diags)
 }
 
-func (r TeamResource) reconcileWorkspaceAccess(ctx context.Context, teamToken string, current, desired map[string]string) error {
+func (r TeamResource) reconcileWorkspaceAccess(ctx context.Context, data *teamResourceModel, current, desired map[string]string, dashboard *string) error {
+	var removed []string
 	for _, token := range slices.Sorted(maps.Keys(current)) {
-		if _, keep := desired[token]; keep {
-			continue
+		if _, keep := desired[token]; !keep {
+			removed = append(removed, token)
 		}
+	}
+
+	teamToken := data.Token.ValueString()
+	if dashboard == nil {
+		if err := r.removeTeamWorkspaces(ctx, teamToken, current, removed); err != nil {
+			return err
+		}
+		return r.updateWorkspaceRoles(ctx, teamToken, current, desired)
+	}
+
+	// A replacement dashboard may need access to a new Workspace before the
+	// Team can switch to it. Verify the dashboard will remain accessible
+	// after any departing Workspaces are removed.
+	if len(removed) > 0 {
+		params := dashboardsv2.NewGetDashboardParamsWithContext(ctx).WithDashboardToken(*dashboard)
+		out, err := r.client.V2.Dashboards.GetDashboard(params, r.client.Auth)
+		if err != nil {
+			return fmt.Errorf("read replacement default dashboard: %w", err)
+		}
+		if _, keep := desired[out.Payload.WorkspaceToken]; !keep {
+			return fmt.Errorf("the default dashboard's Workspace %q must be included in workspace_access", out.Payload.WorkspaceToken)
+		}
+	}
+	if err := r.updateWorkspaceRoles(ctx, teamToken, current, desired); err != nil {
+		return err
+	}
+	if err := r.setTeamDefaultDashboard(ctx, data, *dashboard); err != nil {
+		return err
+	}
+	return r.removeTeamWorkspaces(ctx, teamToken, current, removed)
+}
+
+func (r TeamResource) removeTeamWorkspaces(ctx context.Context, teamToken string, current map[string]string, removed []string) error {
+	for _, token := range removed {
 		params := teamsv2.NewRemoveTeamWorkspaceParamsWithContext(ctx).WithTeamToken(teamToken).WithWorkspaceToken(token)
 		_, err := r.client.V2.Teams.RemoveTeamWorkspace(params, r.client.Auth)
 		var notFound *teamsv2.RemoveTeamWorkspaceNotFound
@@ -187,7 +245,10 @@ func (r TeamResource) reconcileWorkspaceAccess(ctx context.Context, teamToken st
 		}
 		delete(current, token)
 	}
+	return nil
+}
 
+func (r TeamResource) updateWorkspaceRoles(ctx context.Context, teamToken string, current, desired map[string]string) error {
 	for _, token := range slices.Sorted(maps.Keys(desired)) {
 		role := desired[token]
 		if existingRole, exists := current[token]; exists {
