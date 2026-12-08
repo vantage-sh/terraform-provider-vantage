@@ -201,6 +201,10 @@ func (r TeamResource) Create(ctx context.Context, req resource.CreateRequest, re
 	var deferredDashboard *string
 	if workspaceAccess != nil {
 		deferredDashboard = rt.DefaultDashboardToken
+		r.validateDefaultDashboardWorkspace(ctx, deferredDashboard, workspaceAccess, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 		rt.DefaultDashboardToken = nil
 	}
 	params.WithCreateTeam(rt)
@@ -398,6 +402,10 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	var deferredDashboard *string
 	if workspaceAccess != nil && model.DefaultDashboardToken != nil {
 		deferredDashboard = model.DefaultDashboardToken
+		r.validateDefaultDashboardWorkspace(ctx, deferredDashboard, workspaceAccess, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
 	} else {
 		body.DefaultDashboardToken = &model.DefaultDashboardToken
 	}

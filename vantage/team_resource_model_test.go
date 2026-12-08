@@ -79,6 +79,10 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 			requests: []string{"GET /dashboards/dshbrd_new", "POST /workspaces wrkspc_c viewer", "PUT default dashboard", "DELETE /workspaces/wrkspc_a", "DELETE /workspaces/wrkspc_b"}},
 		{name: "dashboard belongs to removed workspace", dashboardWorkspace: "wrkspc_a", desired: map[string]string{"wrkspc_c": "viewer"}, want: initial,
 			requests: []string{"GET /dashboards/dshbrd_new"}, wantError: "must be included in workspace_access"},
+		{name: "create dashboard outside desired workspaces", create: true, dashboardWorkspace: "wrkspc_c", desired: initial,
+			requests: []string{"GET /dashboards/dshbrd_new"}, wantError: "must be included in workspace_access"},
+		{name: "update dashboard outside retained workspaces", dashboardWorkspace: "wrkspc_c", desired: initial,
+			requests: []string{"GET /dashboards/dshbrd_new"}, wantError: "must be included in workspace_access"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := maps.Clone(initial)
@@ -86,6 +90,7 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 				current = make(map[string]string)
 			}
 			var requests []string
+			var teamWrites atomic.Int32
 			var dashboard *string
 			if tc.dashboardWorkspace != "" {
 				oldDashboard := "dshbrd_old"
@@ -96,6 +101,7 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch req.Method + " " + req.URL.Path {
 				case "POST /v2/teams", "PUT " + teamPath:
+					teamWrites.Add(1)
 					var body map[string]json.RawMessage
 					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
 						t.Error(err)
@@ -242,6 +248,12 @@ func TestTeamWorkspaceAccessRequests(t *testing.T) {
 			}
 			if !slices.Equal(requests, tc.requests) {
 				t.Fatalf("nested writes = %v, want %v", requests, tc.requests)
+			}
+			if tc.wantError != "" && dashboard != nil {
+				if teamWrites.Load() != 0 {
+					t.Fatal("invalid dashboard must be rejected before writing the Team")
+				}
+				return
 			}
 			var result teamResourceModel
 			if d := state.Get(ctx, &result); d.HasError() {

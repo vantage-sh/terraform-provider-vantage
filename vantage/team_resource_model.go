@@ -153,6 +153,24 @@ func checkWorkspaceVisibility(tokens []string, roles map[string]string, diags *d
 	}
 }
 
+// Validate the requested dashboard against the final membership before writing
+// the Team or any of its Workspace roles.
+func (r TeamResource) validateDefaultDashboardWorkspace(ctx context.Context, token *string, desired map[string]string, diags *diag.Diagnostics) {
+	if token == nil {
+		return
+	}
+	params := dashboardsv2.NewGetDashboardParamsWithContext(ctx).WithDashboardToken(*token)
+	out, err := r.client.V2.Dashboards.GetDashboard(params, r.client.Auth)
+	if err != nil {
+		handleError("Read Team Default Dashboard", diags, err)
+		return
+	}
+	if _, included := desired[out.Payload.WorkspaceToken]; !included {
+		diags.AddAttributeError(path.Root("default_dashboard_token"), "Default Dashboard Workspace Missing",
+			fmt.Sprintf("The default dashboard's Workspace %q must be included in workspace_access.", out.Payload.WorkspaceToken))
+	}
+}
+
 func (r TeamResource) setTeamDefaultDashboard(ctx context.Context, data *teamResourceModel, token string) error {
 	body := struct {
 		DefaultDashboardToken string `json:"default_dashboard_token"`
@@ -214,18 +232,7 @@ func (r TeamResource) reconcileWorkspaceAccess(ctx context.Context, data *teamRe
 	}
 
 	// A replacement dashboard may need access to a new Workspace before the
-	// Team can switch to it. Verify the dashboard will remain accessible
-	// after any departing Workspaces are removed.
-	if len(removed) > 0 {
-		params := dashboardsv2.NewGetDashboardParamsWithContext(ctx).WithDashboardToken(*dashboard)
-		out, err := r.client.V2.Dashboards.GetDashboard(params, r.client.Auth)
-		if err != nil {
-			return fmt.Errorf("read replacement default dashboard: %w", err)
-		}
-		if _, keep := desired[out.Payload.WorkspaceToken]; !keep {
-			return fmt.Errorf("the default dashboard's Workspace %q must be included in workspace_access", out.Payload.WorkspaceToken)
-		}
-	}
+	// Team can switch to it and remove any departing Workspaces.
 	if err := r.updateWorkspaceRoles(ctx, teamToken, current, desired); err != nil {
 		return err
 	}
