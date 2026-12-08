@@ -3,11 +3,14 @@ package vantage
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/planmodifiers"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/resource_team"
@@ -19,6 +22,7 @@ var (
 	_ resource.Resource                 = (*TeamResource)(nil)
 	_ resource.ResourceWithConfigure    = (*TeamResource)(nil)
 	_ resource.ResourceWithImportState  = (*TeamResource)(nil)
+	_ resource.ResourceWithModifyPlan   = (*TeamResource)(nil)
 	_ resource.ResourceWithUpgradeState = (*TeamResource)(nil)
 )
 
@@ -38,6 +42,7 @@ type teamResourceModel struct {
 	UserEmails            types.Set    `tfsdk:"user_emails"`
 	UserTokens            types.Set    `tfsdk:"user_tokens"`
 	WorkspaceTokens       types.Set    `tfsdk:"workspace_tokens"`
+	WorkspaceAccess       types.Set    `tfsdk:"workspace_access"`
 }
 
 func NewTeamResource() resource.Resource {
@@ -50,6 +55,19 @@ func (r *TeamResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r TeamResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = teamResourceSchemaV1(ctx)
+}
+
+func (r TeamResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var config, state teamResourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || config.WorkspaceAccess.IsNull() {
+		return
+	}
+	state.checkWorkspaceVisibility(ctx, &resp.Diagnostics)
 }
 
 // UpgradeState converts prior schema versions to the current schema version.
@@ -103,23 +121,55 @@ func teamResourceSchemaV1(ctx context.Context) schema.Schema {
 		ElementType:         types.StringType,
 		Optional:            true,
 		Computed:            true,
-		Description:         "The Workspace tokens to associate to the Team.",
-		MarkdownDescription: "The Workspace tokens to associate to the Team.",
+		Description:         "Workspace tokens to associate to the Team. Conflicts with workspace_access. New associations default to editor; retained Workspaces keep their roles.",
+		MarkdownDescription: "Workspace tokens to associate to the Team. Conflicts with workspace_access. New associations default to editor; retained Workspaces keep their roles.",
+		Validators:          []validator.Set{setvalidator.ConflictsWith(path.MatchRoot("workspace_access"))},
+	}
+	s.Attributes["workspace_access"] = schema.SetNestedAttribute{
+		Optional:            true,
+		Computed:            true,
+		Description:         "Workspace access for the Team. Use an empty set to remove all Workspace associations. Conflicts with workspace_tokens. Omit both attributes to preserve existing access.",
+		MarkdownDescription: "Workspace access for the Team. Use an empty set to remove all Workspace associations. Conflicts with workspace_tokens. Omit both attributes to preserve existing access.",
+		NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+			"workspace_token": schema.StringAttribute{
+				Optional:            true,
+				Computed:            true,
+				MarkdownDescription: "The Workspace token. Required for each entry.",
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+			},
+			"role": schema.StringAttribute{
+				Optional:            true,
+				Computed:            true,
+				MarkdownDescription: "The Team's Workspace role. Each entry requires `editor` or `viewer`.",
+				Validators:          []validator.String{stringvalidator.OneOf("editor", "viewer")},
+			},
+		}},
+		// Computed children let Terraform retain read-back roles when this
+		// entire set is omitted. Validate required fields on configured entries.
+		Validators: []validator.Set{setvalidator.ConflictsWith(path.MatchRoot("workspace_tokens")), workspaceAccessValidator{}},
 	}
 	return s
 }
 
 func (r TeamResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var data *teamResourceModel
+	var data, config *teamResourceModel
 
 	// Read Terraform plan data into the model
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	params := teamsv2.NewCreateTeamParams()
+	workspaceAccess, workspaceTokens := data.workspacePayload(ctx, config, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if workspaceTokens == nil {
+		workspaceTokens = []string{}
+	}
+	params := teamsv2.NewCreateTeamParamsWithContext(ctx)
 
 	var userTokens []types.String
 	if !data.UserTokens.IsNull() && !data.UserTokens.IsUnknown() {
@@ -139,27 +189,35 @@ func (r TeamResource) Create(ctx context.Context, req resource.CreateRequest, re
 		}
 	}
 
-	var workspaceTokens []types.String
-	if !data.WorkspaceTokens.IsNull() && !data.WorkspaceTokens.IsUnknown() {
-		workspaceTokens = make([]types.String, 0, len(data.WorkspaceTokens.Elements()))
-		resp.Diagnostics.Append(data.WorkspaceTokens.ElementsAs(ctx, &workspaceTokens, false)...)
-		if resp.Diagnostics.HasError() {
-			return
-		}
-	}
-
 	rt := &modelsv2.CreateTeam{
 		Name:                  data.Name.ValueStringPointer(),
-		Description:           data.Description.ValueString(),
 		DefaultDashboardToken: nullableStringPointer(data.DefaultDashboardToken),
 		UserTokens:            fromStringsValue(userTokens),
 		UserEmails:            fromStringsValue(userEmails),
-		WorkspaceTokens:       fromStringsValue(workspaceTokens),
 		Role:                  data.Role.ValueString(),
+		WorkspaceTokens:       workspaceTokens,
 	}
 
+	var deferredDashboard *string
+	if workspaceAccess != nil {
+		deferredDashboard = rt.DefaultDashboardToken
+		r.validateDefaultDashboardWorkspace(ctx, deferredDashboard, workspaceAccess, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		rt.DefaultDashboardToken = nil
+	}
 	params.WithCreateTeam(rt)
-	out, err := r.client.V2.Teams.CreateTeam(params, r.client.Auth)
+	// The SDK omits an empty description, but Terraform distinguishes it from
+	// an unset description.
+	body := struct {
+		*modelsv2.CreateTeam
+		Description *string `json:"description,omitempty"`
+	}{rt, data.Description.ValueStringPointer()}
+	if data.Description.IsUnknown() {
+		body.Description = nil
+	}
+	out, err := r.client.V2.Teams.CreateTeam(params, r.client.Auth, teamRequestBody(body))
 	if err != nil {
 		if e, ok := err.(*teamsv2.CreateTeamBadRequest); ok {
 			handleBadRequest("Create Team Resource", &resp.Diagnostics, e.GetPayload())
@@ -184,14 +242,6 @@ func (r TeamResource) Create(ctx context.Context, req resource.CreateRequest, re
 	if data.Role.IsNull() || data.Role.IsUnknown() {
 		data.Role = types.StringValue("editor")
 	}
-	if out.Payload.WorkspaceTokens != nil {
-		workspaceTokensValue, diag := types.SetValueFrom(ctx, types.StringType, out.Payload.WorkspaceTokens)
-		if diag.HasError() {
-			resp.Diagnostics.Append(diag...)
-			return
-		}
-		data.WorkspaceTokens = workspaceTokensValue
-	}
 
 	if out.Payload.UserTokens != nil {
 		userTokensValue, diag := types.SetValueFrom(ctx, types.StringType, out.Payload.UserTokens)
@@ -211,6 +261,7 @@ func (r TeamResource) Create(ctx context.Context, req resource.CreateRequest, re
 		data.UserEmails = userEmailsValue
 	}
 
+	r.setWorkspaceState(ctx, data, out.Payload.WorkspaceTokens, workspaceAccess, deferredDashboard, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -222,7 +273,7 @@ func (r TeamResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 		return
 	}
 
-	params := teamsv2.NewGetTeamParams()
+	params := teamsv2.NewGetTeamParamsWithContext(ctx)
 	params.SetTeamToken(state.Token.ValueString())
 	out, err := r.client.V2.Teams.GetTeam(params, r.client.Auth)
 	if err != nil {
@@ -259,19 +310,16 @@ func (r TeamResource) Read(ctx context.Context, req resource.ReadRequest, resp *
 	}
 	state.UserEmails = userEmails
 
-	workspaceTokensValue, diag := types.SetValueFrom(ctx, types.StringType, out.Payload.WorkspaceTokens)
-	if diag.HasError() {
-		resp.Diagnostics.Append(diag...)
-		return
-	}
-	state.WorkspaceTokens = workspaceTokensValue
-
 	// Role is not returned by the API, so preserve the create/update default
 	// when initializing state during import.
 	if state.Role.IsNull() || state.Role.IsUnknown() {
 		state.Role = types.StringValue("editor")
 	}
 
+	r.setWorkspaceState(ctx, state, out.Payload.WorkspaceTokens, nil, nil, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -289,7 +337,14 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	params := teamsv2.NewUpdateTeamParams()
+	workspaceAccess, workspaceTokens := data.workspacePayload(ctx, config, &resp.Diagnostics)
+	if workspaceAccess != nil {
+		state.checkWorkspaceVisibility(ctx, &resp.Diagnostics)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	params := teamsv2.NewUpdateTeamParamsWithContext(ctx)
 	params.WithTeamToken(data.Token.ValueString())
 
 	userTokens := []string{}
@@ -328,25 +383,40 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		return
 	}
 
-	workspaceTokens := []string{}
-	if !data.WorkspaceTokens.IsNull() && !data.WorkspaceTokens.IsUnknown() {
-		resp.Diagnostics.Append(data.WorkspaceTokens.ElementsAs(ctx, &workspaceTokens, false)...)
-	}
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
 	model := &modelsv2.UpdateTeam{
 		Name:                  data.Name.ValueString(),
-		Description:           data.Description.ValueString(),
 		DefaultDashboardToken: nullableStringPointer(data.DefaultDashboardToken),
 		UserTokens:            userTokens,
 		UserEmails:            userEmails,
 		WorkspaceTokens:       workspaceTokens,
 	}
 
+	// A nil SDK slice sends JSON null, which clears associations. A pointer
+	// lets us omit the field when unmanaged and still send an explicit [].
+	body := struct {
+		*modelsv2.UpdateTeam
+		DefaultDashboardToken **string  `json:"default_dashboard_token,omitempty"`
+		Description           *string   `json:"description,omitempty"`
+		WorkspaceTokens       *[]string `json:"workspace_tokens,omitempty"`
+	}{UpdateTeam: model}
+	var deferredDashboard *string
+	if workspaceAccess != nil && model.DefaultDashboardToken != nil {
+		deferredDashboard = model.DefaultDashboardToken
+		r.validateDefaultDashboardWorkspace(ctx, deferredDashboard, workspaceAccess, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+	} else {
+		body.DefaultDashboardToken = &model.DefaultDashboardToken
+	}
+	if !data.Description.IsUnknown() {
+		body.Description = data.Description.ValueStringPointer()
+	}
+	if workspaceTokens != nil {
+		body.WorkspaceTokens = &workspaceTokens
+	}
 	params.WithUpdateTeam(model)
-	out, err := r.client.V2.Teams.UpdateTeam(params, r.client.Auth)
+	out, err := r.client.V2.Teams.UpdateTeam(params, r.client.Auth, teamRequestBody(body))
 	if err != nil {
 		handleError("Update Team Resource", &resp.Diagnostics, err)
 		return
@@ -365,13 +435,6 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 		data.Role = types.StringValue("editor")
 	}
 
-	workspaceTokensValue, diag := types.SetValueFrom(ctx, types.StringType, out.Payload.WorkspaceTokens)
-	if diag.HasError() {
-		resp.Diagnostics.Append(diag...)
-		return
-	}
-	data.WorkspaceTokens = workspaceTokensValue
-
 	userTokensValue, diag := types.SetValueFrom(ctx, types.StringType, out.Payload.UserTokens)
 	if diag.HasError() {
 		resp.Diagnostics.Append(diag...)
@@ -386,6 +449,7 @@ func (r TeamResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	}
 	data.UserEmails = userEmailsValue
 	data.Id = types.StringValue(out.Payload.Token)
+	r.setWorkspaceState(ctx, data, out.Payload.WorkspaceTokens, workspaceAccess, deferredDashboard, &resp.Diagnostics)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 

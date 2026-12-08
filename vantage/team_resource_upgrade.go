@@ -48,6 +48,7 @@ func upgradeTeamStateV0toV1(ctx context.Context, req resource.UpgradeStateReques
 		UserEmails:            stringListToSet(ctx, prior.UserEmails, &resp.Diagnostics),
 		UserTokens:            stringListToSet(ctx, prior.UserTokens, &resp.Diagnostics),
 		WorkspaceTokens:       stringListToSet(ctx, prior.WorkspaceTokens, &resp.Diagnostics),
+		WorkspaceAccess:       types.SetNull(teamWorkspaceAccessType()),
 	}
 	if resp.Diagnostics.HasError() {
 		return
