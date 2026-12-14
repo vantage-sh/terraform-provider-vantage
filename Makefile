@@ -8,6 +8,8 @@ generate:
 	jq -f fix-dashboard-widget-content.jq tmp.json > tmp.json.fixed && mv tmp.json.fixed tmp.json
 	@echo "Normalizing custom calculation schemas for Terraform codegen"
 	jq -f fix-custom-calculation-schema.jq tmp.json > tmp.json.fixed && mv tmp.json.fixed tmp.json
+	@echo "Renaming data import lock provider so it is not a reserved Terraform attribute"
+	jq -f fix-data-import-lock-schema.jq tmp.json > tmp.json.fixed && mv tmp.json.fixed tmp.json
 	@echo "Generating spec from OAS3 swagger file"
 	tfplugingen-openapi generate --config generator.yaml --output spec.json tmp.json
 	jq -f add-ids.jq spec.json > spec.json.tmp && mv spec.json.tmp spec.json
