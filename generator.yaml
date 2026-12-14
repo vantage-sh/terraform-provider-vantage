@@ -42,6 +42,30 @@ resources:
             description: The token of the dashboard notification
         aliases:
           dashboard_notification_token: token
+  data_import_lock:
+    create:
+      path: /data_import_locks
+      method: POST
+    read:
+      path: /data_import_locks/{data_import_lock_token}
+      method: GET
+    update:
+      path: /data_import_locks/{data_import_lock_token}
+      method: PUT
+    delete:
+      path: /data_import_locks/{data_import_lock_token}
+      method: DELETE
+    schema:
+      attributes:
+        overrides:
+          token:
+            description: The token of the data import lock.
+          cost_provider:
+            description: The cost provider to lock, for example aws or gcp. An account has one lock per provider. Changing this value replaces the lock. This is the API provider field.
+          locked_until:
+            description: The last billing month included in the lock, as the first day of that month (YYYY-MM-DD). That month and every earlier month stay locked. The current month cannot be locked. The previous month can be locked on or after the 15th.
+        aliases:
+          data_import_lock_token: token
   billing_rule:
     create:
       path: /billing_rules
@@ -511,6 +535,15 @@ resources:
         aliases:
           scenario_model_token: token
 data_sources:
+  data_import_locks:
+    read:
+      path: /data_import_locks
+      method: GET
+    schema:
+      ignores:
+        - limit
+        - links
+        - page
   billing_rules:
     read:
       path: /billing_rules
