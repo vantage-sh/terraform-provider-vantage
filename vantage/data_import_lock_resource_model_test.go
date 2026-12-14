@@ -1,6 +1,7 @@
 package vantage
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -110,7 +111,7 @@ func TestExistingDataImportLock(t *testing.T) {
 
 func TestCreatedDataImportLock(t *testing.T) {
 	createdLock := &modelsv2.DataImportLock{Token: "etl_lck_new", Provider: "aws"}
-	updatedLock := &modelsv2.DataImportLock{Token: "etl_lck_old", Provider: "aws"}
+	updatedLock := &modelsv2.DataImportLock{Token: "etl_lck_old", Provider: "aws", LockedUntil: "2026-08-01"}
 
 	payload, adopted := createdDataImportLock(nil, &integrationsv2.CreateDataImportLockCreated{Payload: createdLock})
 	if adopted || payload != createdLock {
@@ -118,8 +119,12 @@ func TestCreatedDataImportLock(t *testing.T) {
 	}
 
 	payload, adopted = createdDataImportLock(&integrationsv2.CreateDataImportLockOK{Payload: updatedLock}, nil)
-	if !adopted || payload != nil {
+	if !adopted || payload != updatedLock {
 		t.Fatalf("updated payload=%v adopted=%v", payload, adopted)
+	}
+	message := dataImportLockExistsMessage("aws", updatedLock, true)
+	if !strings.Contains(message, updatedLock.Token) || !strings.Contains(message, updatedLock.LockedUntil) || !strings.Contains(message, "not in Terraform state") {
+		t.Fatalf("updated lock message = %q", message)
 	}
 
 	payload, adopted = createdDataImportLock(nil, nil)

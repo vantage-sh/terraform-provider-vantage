@@ -108,7 +108,7 @@ func (r *dataImportLockResource) Create(ctx context.Context, req resource.Create
 	if existing := existingDataImportLock(locks, data.CostProvider.ValueString()); existing != nil {
 		resp.Diagnostics.AddError(
 			"Data import lock already exists",
-			fmt.Sprintf("A lock for cost provider %q already exists (%s). Import that token instead of creating a new resource.", existing.Provider, existing.Token),
+			dataImportLockExistsMessage(data.CostProvider.ValueString(), existing, false),
 		)
 		return
 	}
@@ -124,7 +124,7 @@ func (r *dataImportLockResource) Create(ctx context.Context, req resource.Create
 	if adopted {
 		resp.Diagnostics.AddError(
 			"Data import lock already exists",
-			"The API updated an existing lock for this cost provider. Import that lock instead of creating a new resource.",
+			dataImportLockExistsMessage(data.CostProvider.ValueString(), payload, true),
 		)
 		return
 	}
@@ -241,14 +241,37 @@ func existingDataImportLock(locks []*modelsv2.DataImportLock, provider string) *
 
 // createdDataImportLock returns the lock from a 201 response. The second result
 // is true when the API returned 200 and updated the provider's existing lock.
+// That payload is the lock after the update, so the caller can name its token.
 func createdDataImportLock(updated *integrationsv2.CreateDataImportLockOK, created *integrationsv2.CreateDataImportLockCreated) (*modelsv2.DataImportLock, bool) {
 	if created != nil && created.Payload != nil {
 		return created.Payload, false
 	}
 	if updated != nil && updated.Payload != nil {
-		return nil, true
+		return updated.Payload, true
 	}
 	return nil, false
+}
+
+func dataImportLockExistsMessage(provider string, lock *modelsv2.DataImportLock, apiUpdated bool) string {
+	token := ""
+	lockedUntil := ""
+	if lock != nil {
+		if lock.Provider != "" {
+			provider = lock.Provider
+		}
+		token = lock.Token
+		lockedUntil = lock.LockedUntil
+	}
+	if apiUpdated {
+		return fmt.Sprintf(
+			"The API updated an existing lock for cost provider %q (%s) and set locked_until to %s. That lock is not in Terraform state. Import %s to manage it.",
+			provider, token, lockedUntil, token,
+		)
+	}
+	return fmt.Sprintf(
+		"A lock for cost provider %q already exists (%s). Import that token instead of creating a new resource.",
+		provider, token,
+	)
 }
 
 func handleDataImportLockError(action string, diags *diag.Diagnostics, err error) {
