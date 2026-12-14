@@ -2,6 +2,7 @@ package vantage
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -11,7 +12,24 @@ import (
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/acctest"
 )
 
+func TestAccVantageDataImportLocksDataSource(t *testing.T) {
+	resource.Test(t, resource.TestCase{
+		PreCheck:                 func() { acctest.PreCheck(t) },
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: `data "vantage_data_import_locks" "test" {}`,
+				Check:  resource.TestCheckResourceAttrSet("data.vantage_data_import_locks.test", "data_import_locks.#"),
+			},
+		},
+	})
+}
+
 func TestAccVantageDataImportLock(t *testing.T) {
+	if os.Getenv("VANTAGE_DATA_IMPORT_LOCK_ACC") == "" {
+		t.Skip("set VANTAGE_DATA_IMPORT_LOCK_ACC=1 when the acceptance API can reach Temporal. Creating or expanding a lock lists in-flight workflows and returns 503 when Temporal is unreachable.")
+	}
+
 	recent, earlier := testAccDataImportLockMonths()
 	resourceName := "vantage_data_import_lock.test"
 	dataSourceName := "data.vantage_data_import_locks.test"

@@ -2,6 +2,7 @@ package vantage
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -45,7 +46,7 @@ func (r *dataImportLockResource) Schema(ctx context.Context, _ resource.SchemaRe
 	s := resource_data_import_lock.DataImportLockResourceSchema(ctx)
 	s.MarkdownDescription = "Manages a Data Import Lock (month lock) for one cost provider. " +
 		"The lock keeps processed costs and Virtual Tag allocations unchanged through `locked_until`, including every earlier month. " +
-		"An account has one lock per provider. " +
+		"An account has one lock per provider. Import an existing lock instead of creating a second resource for that provider. " +
 		"Creating, updating, and deleting require a user API token for an Organization Owner or Integration Owner. " +
 		"Destroying the resource removes the lock and does not reprocess data."
 
@@ -99,6 +100,19 @@ func (r *dataImportLockResource) Create(ctx context.Context, req resource.Create
 		return
 	}
 
+	locks, listDiags := listDataImportLocks(r.client)
+	resp.Diagnostics.Append(listDiags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if existing := existingDataImportLock(locks, data.CostProvider.ValueString()); existing != nil {
+		resp.Diagnostics.AddError(
+			"Data import lock already exists",
+			fmt.Sprintf("A lock for cost provider %q already exists (%s). Import that token instead of creating a new resource.", existing.Provider, existing.Token),
+		)
+		return
+	}
+
 	params := integrationsv2.NewCreateDataImportLockParams().WithCreateDataImportLock(body)
 	updated, created, err := r.client.V2.Integrations.CreateDataImportLock(params, r.client.Auth)
 	if err != nil {
@@ -106,7 +120,14 @@ func (r *dataImportLockResource) Create(ctx context.Context, req resource.Create
 		return
 	}
 
-	payload := dataImportLockPayload(updated, created)
+	payload, adopted := createdDataImportLock(updated, created)
+	if adopted {
+		resp.Diagnostics.AddError(
+			"Data import lock already exists",
+			"The API updated an existing lock for this cost provider. Import that lock instead of creating a new resource.",
+		)
+		return
+	}
 	if payload == nil {
 		resp.Diagnostics.AddError("Empty Data Import Lock response", "The API returned an empty DataImportLock.")
 		return
@@ -193,14 +214,41 @@ func (r *dataImportLockResource) ImportState(ctx context.Context, req resource.I
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 }
 
-func dataImportLockPayload(updated *integrationsv2.CreateDataImportLockOK, created *integrationsv2.CreateDataImportLockCreated) *modelsv2.DataImportLock {
-	if created != nil && created.Payload != nil {
-		return created.Payload
+func listDataImportLocks(client *Client) ([]*modelsv2.DataImportLock, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	limit := int32(1000)
+	params := integrationsv2.NewGetDataImportLocksParams().WithLimit(&limit)
+	out, err := client.V2.Integrations.GetDataImportLocks(params, client.Auth)
+	if err != nil {
+		handleDataImportLockError("Read Data Import Locks", &diags, err)
+		return nil, diags
 	}
-	if updated != nil {
-		return updated.Payload
+	if out == nil || out.Payload == nil {
+		diags.AddError("Empty Data Import Locks response", "The API returned an empty DataImportLocks list.")
+		return nil, diags
+	}
+	return out.Payload.DataImportLocks, diags
+}
+
+func existingDataImportLock(locks []*modelsv2.DataImportLock, provider string) *modelsv2.DataImportLock {
+	for _, lock := range locks {
+		if lock != nil && lock.Provider == provider {
+			return lock
+		}
 	}
 	return nil
+}
+
+// createdDataImportLock returns the lock from a 201 response. The second result
+// is true when the API returned 200 and updated the provider's existing lock.
+func createdDataImportLock(updated *integrationsv2.CreateDataImportLockOK, created *integrationsv2.CreateDataImportLockCreated) (*modelsv2.DataImportLock, bool) {
+	if created != nil && created.Payload != nil {
+		return created.Payload, false
+	}
+	if updated != nil && updated.Payload != nil {
+		return nil, true
+	}
+	return nil, false
 }
 
 func handleDataImportLockError(action string, diags *diag.Diagnostics, err error) {

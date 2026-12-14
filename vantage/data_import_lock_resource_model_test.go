@@ -7,6 +7,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	modelsv2 "github.com/vantage-sh/vantage-go/vantagev2/models"
+	integrationsv2 "github.com/vantage-sh/vantage-go/vantagev2/vantage/integrations"
 )
 
 func TestDataImportLockModel_applyAndWrite(t *testing.T) {
@@ -93,5 +94,36 @@ func TestDataImportLockModel_emptyPayload(t *testing.T) {
 	var model dataImportLockModel
 	if diags := model.applyPayload(nil); !diags.HasError() {
 		t.Fatal("expected an error for an empty payload")
+	}
+}
+
+func TestExistingDataImportLock(t *testing.T) {
+	aws := &modelsv2.DataImportLock{Token: "etl_lck_aws", Provider: "aws"}
+	gcp := &modelsv2.DataImportLock{Token: "etl_lck_gcp", Provider: "gcp"}
+	if got := existingDataImportLock([]*modelsv2.DataImportLock{nil, gcp, aws}, "aws"); got != aws {
+		t.Fatalf("existing aws lock = %#v", got)
+	}
+	if got := existingDataImportLock([]*modelsv2.DataImportLock{gcp}, "aws"); got != nil {
+		t.Fatalf("missing aws lock = %#v", got)
+	}
+}
+
+func TestCreatedDataImportLock(t *testing.T) {
+	createdLock := &modelsv2.DataImportLock{Token: "etl_lck_new", Provider: "aws"}
+	updatedLock := &modelsv2.DataImportLock{Token: "etl_lck_old", Provider: "aws"}
+
+	payload, adopted := createdDataImportLock(nil, &integrationsv2.CreateDataImportLockCreated{Payload: createdLock})
+	if adopted || payload != createdLock {
+		t.Fatalf("created payload=%v adopted=%v", payload, adopted)
+	}
+
+	payload, adopted = createdDataImportLock(&integrationsv2.CreateDataImportLockOK{Payload: updatedLock}, nil)
+	if !adopted || payload != nil {
+		t.Fatalf("updated payload=%v adopted=%v", payload, adopted)
+	}
+
+	payload, adopted = createdDataImportLock(nil, nil)
+	if adopted || payload != nil {
+		t.Fatalf("empty payload=%v adopted=%v", payload, adopted)
 	}
 }

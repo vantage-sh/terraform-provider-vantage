@@ -3,12 +3,12 @@
 page_title: "vantage_data_import_lock Resource - terraform-provider-vantage"
 subcategory: ""
 description: |-
-  Manages a Data Import Lock (month lock) for one cost provider. The lock keeps processed costs and Virtual Tag allocations unchanged through locked_until, including every earlier month. An account has one lock per provider. Creating, updating, and deleting require a user API token for an Organization Owner or Integration Owner. Destroying the resource removes the lock and does not reprocess data.
+  Manages a Data Import Lock (month lock) for one cost provider. The lock keeps processed costs and Virtual Tag allocations unchanged through locked_until, including every earlier month. An account has one lock per provider. Import an existing lock instead of creating a second resource for that provider. Creating, updating, and deleting require a user API token for an Organization Owner or Integration Owner. Destroying the resource removes the lock and does not reprocess data.
 ---
 
 # vantage_data_import_lock (Resource)
 
-Manages a Data Import Lock (month lock) for one cost provider. The lock keeps processed costs and Virtual Tag allocations unchanged through `locked_until`, including every earlier month. An account has one lock per provider. Creating, updating, and deleting require a user API token for an Organization Owner or Integration Owner. Destroying the resource removes the lock and does not reprocess data.
+Manages a Data Import Lock (month lock) for one cost provider. The lock keeps processed costs and Virtual Tag allocations unchanged through `locked_until`, including every earlier month. An account has one lock per provider. Import an existing lock instead of creating a second resource for that provider. Creating, updating, and deleting require a user API token for an Organization Owner or Integration Owner. Destroying the resource removes the lock and does not reprocess data.
 
 ## Example Usage
 

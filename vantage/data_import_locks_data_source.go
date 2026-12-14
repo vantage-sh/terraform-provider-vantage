@@ -8,7 +8,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/vantage-sh/terraform-provider-vantage/vantage/datasource_data_import_locks"
-	integrationsv2 "github.com/vantage-sh/vantage-go/vantagev2/vantage/integrations"
 )
 
 var (
@@ -49,20 +48,14 @@ func (d *dataImportLocksDataSource) Read(ctx context.Context, req datasource.Rea
 		return
 	}
 
-	limit := int32(1000)
-	params := integrationsv2.NewGetDataImportLocksParams().WithLimit(&limit)
-	out, err := d.client.V2.Integrations.GetDataImportLocks(params, d.client.Auth)
-	if err != nil {
-		handleDataImportLockError("Read Data Import Locks", &resp.Diagnostics, err)
-		return
-	}
-	if out.Payload == nil {
-		resp.Diagnostics.AddError("Empty Data Import Locks response", "The API returned an empty DataImportLocks list.")
+	apiLocks, listDiags := listDataImportLocks(d.client)
+	resp.Diagnostics.Append(listDiags...)
+	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	locks := make([]attr.Value, 0, len(out.Payload.DataImportLocks))
-	for _, lock := range out.Payload.DataImportLocks {
+	locks := make([]attr.Value, 0, len(apiLocks))
+	for _, lock := range apiLocks {
 		var model dataImportLockModel
 		resp.Diagnostics.Append(model.applyPayload(lock)...)
 		if resp.Diagnostics.HasError() {
